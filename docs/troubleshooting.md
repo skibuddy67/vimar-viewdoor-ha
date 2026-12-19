@@ -34,6 +34,15 @@ For a managed bridge, the bridge output is written to the Home Assistant log
 with the `Vimar bridge:` prefix. For a legacy external bridge, read its
 container/service logs.
 
+## Doorbell not reachable during setup
+
+The config flow probes the local CGI over HTTPS on 443 and then HTTP on 80.
+If both fail, the Home Assistant log records the endpoints and the real
+reason (connection error, timeout or non-Vimar HTTP response). Check that the
+doorbell IP is correct, then open the integration options to set the
+**CGI protocol** and **CGI port** manually if the doorbell uses a different
+port. Older entries created before this detection keep using HTTP on 80.
+
 ## Camera does not appear
 
 - Check the `Bridge RTSP URL for <name>` line in the log: the bridge may have

@@ -37,6 +37,7 @@
         "description": "Impostazioni avanzate. Normalmente non serve modificarle: il setup automatico le crea da solo. Il bridge gestito usa il primo blocco di porte libero a partire dalla porta RTSP.",
         "data": {
           "host": "Host del citofono",
+          "scheme": "Protocollo CGI (preferibile HTTPS)",
           "port": "Porta CGI",
           "auth_code": "Out-auth-code (64 hex) o codice etichetta",
           "name": "Nome",

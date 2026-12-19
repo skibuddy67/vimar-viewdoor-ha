@@ -37,6 +37,7 @@
         "description": "Advanced settings. Normally leave these unchanged; the one-step setup creates them automatically. The managed bridge uses the first free block of ports at or above the RTSP port.",
         "data": {
           "host": "Doorbell host",
+          "scheme": "CGI protocol (HTTPS preferred)",
           "port": "CGI port",
           "auth_code": "Out-auth-code (64 hex) or label code",
           "name": "Name",

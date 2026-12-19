@@ -12,14 +12,13 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import VimarClient
+from .api import VimarClient, resolve_endpoint
 from .bridge_process import BridgeProcess
 from .const import (
     BRIDGE_MODE_EMBEDDED,
     CONF_AUTH_CODE,
     CONF_BRIDGE_MODE,
     CONF_HOST,
-    CONF_PORT,
     CONF_STREAM_PORT,
     DEFAULT_RTSP_PORT,
     DEFAULT_WEBHOOK_BASE,
@@ -60,11 +59,13 @@ def preferred_stream_port(config: dict) -> int:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up one doorbell."""
     config = {**entry.data, **entry.options}
+    scheme, port = resolve_endpoint(config)
     client = VimarClient(
         async_get_clientsession(hass),
         config[CONF_HOST],
         config[CONF_AUTH_CODE],
-        int(config[CONF_PORT]),
+        port,
+        scheme,
     )
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = client
 

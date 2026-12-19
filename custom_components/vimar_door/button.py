@@ -10,8 +10,8 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .api import VimarClient, VimarError
-from .const import CONF_HOST, CONF_NAME, DOMAIN
+from .api import VimarClient, VimarError, configuration_url
+from .const import CONF_NAME, DOMAIN
 
 # The pedestrian gate is relay 2 on the IDS9457W; relay 1 is the other output.
 RELAY_2 = 2
@@ -74,7 +74,7 @@ class VimarDoorButton(ButtonEntity):
             name=config[CONF_NAME],
             manufacturer="Vimar",
             model="VIEW Door (Qualvision)",
-            configuration_url=f"http://{config[CONF_HOST]}/",
+            configuration_url=configuration_url(config),
         )
 
     async def async_press(self) -> None:

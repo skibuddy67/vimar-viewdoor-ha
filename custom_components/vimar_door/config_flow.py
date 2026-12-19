@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from .api import VimarClient, VimarError
+from .api import VimarClient, VimarError, normalize_scheme
 from .bootstrap import BootstrapError, BootstrapResult, bootstrap, new_client_id
 from .const import (
     BRIDGE_MODE_EMBEDDED,
@@ -29,17 +30,23 @@ from .const import (
     CONF_NAME,
     CONF_PASSWORD,
     CONF_PORT,
+    CONF_SCHEME,
     CONF_STREAM_PORT,
     CONF_STREAM_URL,
     CONF_TWO_WAY,
+    DEFAULT_HTTPS_PORT,
     DEFAULT_PORT,
     DEFAULT_RTSP_PORT,
     DEFAULT_STREAM_URL,
     DOMAIN,
+    SCHEME_HTTP,
+    SCHEME_HTTPS,
     STREAM_PORT_MAX,
     STREAM_PORT_MIN,
 )
 from .ports import stream_url as bridge_stream_url
+
+_LOGGER = logging.getLogger(__name__)
 
 CLOUD_ACCOUNT_FILE = "cloud-account.json"
 STREAM_CREDENTIALS_FILE = "stream_credentials.json"
@@ -98,6 +105,11 @@ def _auto_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
     )
 
 
+def _scheme_selector() -> vol.In:
+    """Return the local CGI protocol selector."""
+    return vol.In({SCHEME_HTTPS: "HTTPS", SCHEME_HTTP: "HTTP"})
+
+
 def _embedded_options_schema(defaults: dict[str, Any]) -> vol.Schema:
     """Build the managed-bridge options form.
 
@@ -108,6 +120,10 @@ def _embedded_options_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Required(
                 CONF_HOST, default=defaults.get(CONF_HOST, "")
             ): TextSelector(),
+            vol.Required(
+                CONF_SCHEME,
+                default=normalize_scheme(defaults.get(CONF_SCHEME)),
+            ): _scheme_selector(),
             vol.Required(
                 CONF_PORT, default=defaults.get(CONF_PORT, DEFAULT_PORT)
             ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
@@ -149,6 +165,10 @@ def _manual_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
                 CONF_HOST, default=values.get(CONF_HOST, "")
             ): TextSelector(),
             vol.Required(
+                CONF_SCHEME,
+                default=normalize_scheme(values.get(CONF_SCHEME)),
+            ): _scheme_selector(),
+            vol.Required(
                 CONF_PORT, default=values.get(CONF_PORT, DEFAULT_PORT)
             ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
             vol.Required(
@@ -170,6 +190,34 @@ def _manual_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
     )
 
 
+async def _async_probe_endpoint(
+    hass,
+    host: str,
+    port: int,
+    auth_code: str,
+    scheme: str,
+) -> tuple[str | None, str]:
+    """Validate one local CGI endpoint; return (error key or None, detail)."""
+    client = VimarClient(
+        async_get_clientsession(hass),
+        host,
+        auth_code,
+        int(port),
+        scheme,
+    )
+    try:
+        await client.async_validate()
+    except VimarError as err:
+        if err.code in ("401", "-1"):
+            return "invalid_auth", f"device error {err.code}"
+        if err.code == "invalid-xml":
+            return "cannot_connect", "non-XML response"
+        return "device_error", f"device error {err.code}"
+    except (aiohttp.ClientError, TimeoutError, OSError) as err:
+        return "cannot_connect", f"{type(err).__name__}: {err}"
+    return None, ""
+
+
 async def _async_validate_device(
     hass,
     host: str,
@@ -177,6 +225,7 @@ async def _async_validate_device(
     auth_code: str,
     two_way: bool,
     stream_url: str,
+    scheme: str = SCHEME_HTTP,
 ) -> dict[str, str]:
     """Validate the local device and the two-way-audio prerequisites."""
     if not host:
@@ -188,21 +237,85 @@ async def _async_validate_device(
     if two_way and not stream_url.startswith(("rtsp://", "rtsps://")):
         return {CONF_STREAM_URL: "two_way_requires_rtsp"}
 
-    client = VimarClient(
-        async_get_clientsession(hass),
-        host,
-        auth_code,
-        int(port),
+    scheme = normalize_scheme(scheme)
+    error, detail = await _async_probe_endpoint(
+        hass, host, port, auth_code, scheme
     )
-    try:
-        await client.async_validate()
-    except VimarError as err:
-        if err.code in ("401", "-1"):
-            return {"base": "invalid_auth"}
-        return {"base": "device_error"}
-    except (aiohttp.ClientError, TimeoutError, OSError):
-        return {"base": "cannot_connect"}
+    if error is not None:
+        if error == "cannot_connect":
+            _LOGGER.warning(
+                "Cannot reach Vimar doorbell at %s://%s:%s: %s",
+                scheme,
+                host,
+                port,
+                detail,
+            )
+        return {"base": error}
     return {}
+
+
+async def _async_detect_device(
+    hass,
+    host: str,
+    auth_code: str,
+    two_way: bool,
+    stream_url: str,
+) -> tuple[dict[str, str], str, int]:
+    """Detect whether the doorbell serves the CGI over HTTPS or HTTP.
+
+    HTTPS on 443 is preferred because newer models only expose the local API
+    there; older models keep working through the HTTP on 80 fallback.
+    """
+    if not host:
+        return {"base": "invalid_host"}, SCHEME_HTTP, DEFAULT_PORT
+    if not auth_code.strip():
+        return {"base": "invalid_auth"}, SCHEME_HTTP, DEFAULT_PORT
+    if not stream_url:
+        return (
+            {CONF_STREAM_URL: "invalid_stream_url"},
+            SCHEME_HTTP,
+            DEFAULT_PORT,
+        )
+    if two_way and not stream_url.startswith(("rtsp://", "rtsps://")):
+        return (
+            {CONF_STREAM_URL: "two_way_requires_rtsp"},
+            SCHEME_HTTP,
+            DEFAULT_PORT,
+        )
+
+    failures: list[str] = []
+    for scheme, port in (
+        (SCHEME_HTTPS, DEFAULT_HTTPS_PORT),
+        (SCHEME_HTTP, DEFAULT_PORT),
+    ):
+        error, detail = await _async_probe_endpoint(
+            hass, host, port, auth_code, scheme
+        )
+        if error is None:
+            _LOGGER.info(
+                "Vimar doorbell at %s uses %s on port %s",
+                host,
+                scheme,
+                port,
+            )
+            return {}, scheme, port
+        _LOGGER.debug(
+            "Vimar probe %s://%s:%s failed: %s",
+            scheme,
+            host,
+            port,
+            detail,
+        )
+        failures.append(f"{scheme}://{host}:{port} ({detail})")
+        if error in ("invalid_auth", "device_error"):
+            return {"base": error}, scheme, port
+
+    _LOGGER.warning(
+        "Cannot reach Vimar doorbell at %s: %s",
+        host,
+        "; ".join(failures),
+    )
+    return {"base": "cannot_connect"}, SCHEME_HTTP, DEFAULT_PORT
 
 
 def _paths(hass) -> tuple[str, str]:
@@ -260,22 +373,20 @@ class VimarDoorConfigFlow(ConfigFlow, domain=DOMAIN):
                         or result.device_name.strip()
                         or host
                     )
-                    errors = await _async_validate_device(
+                    errors, scheme, port = await _async_detect_device(
                         self.hass,
                         host,
-                        DEFAULT_PORT,
                         result.auth_code,
                         two_way,
                         DEFAULT_STREAM_URL,
                     )
                     if not errors:
-                        await self.async_set_unique_id(
-                            f"{host}:{DEFAULT_PORT}"
-                        )
+                        await self.async_set_unique_id(f"{host}:{port}")
                         self._abort_if_unique_id_configured()
                         data = {
                             CONF_HOST: host,
-                            CONF_PORT: DEFAULT_PORT,
+                            CONF_PORT: port,
+                            CONF_SCHEME: scheme,
                             CONF_STREAM_PORT: DEFAULT_RTSP_PORT,
                             CONF_AUTH_CODE: result.auth_code,
                             CONF_NAME: resolved_name,
@@ -313,6 +424,11 @@ class VimarDoorOptionsFlow(OptionsFlow):
         if user_input is not None:
             host = _normalize_host(user_input[CONF_HOST])
             two_way = bool(user_input[CONF_TWO_WAY])
+            scheme = normalize_scheme(
+                user_input.get(
+                    CONF_SCHEME, current.get(CONF_SCHEME, SCHEME_HTTP)
+                )
+            )
             stream_port: int | None = None
             if embedded:
                 try:
@@ -329,11 +445,13 @@ class VimarDoorOptionsFlow(OptionsFlow):
                 user_input[CONF_AUTH_CODE],
                 two_way,
                 stream_url,
+                scheme,
             )
             if not errors:
                 data = {
                     **user_input,
                     CONF_HOST: host,
+                    CONF_SCHEME: scheme,
                     CONF_NAME: user_input[CONF_NAME].strip() or host,
                     CONF_STREAM_URL: stream_url,
                 }
@@ -342,6 +460,9 @@ class VimarDoorOptionsFlow(OptionsFlow):
                 return self.async_create_entry(title="", data=data)
 
         defaults = {**current, **(user_input or {})}
+        defaults[CONF_SCHEME] = normalize_scheme(
+            defaults.get(CONF_SCHEME)
+        )
         return self.async_show_form(
             step_id="init",
             data_schema=(

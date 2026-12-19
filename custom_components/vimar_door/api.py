@@ -5,17 +5,64 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
-from typing import Final
+from collections.abc import Mapping
+from typing import Any, Final
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
 import aiohttp
 
-from .const import DEFAULT_PORT, DOOR_CHANNEL
+from .const import (
+    CONF_HOST,
+    CONF_PORT,
+    CONF_SCHEME,
+    DEFAULT_HTTPS_PORT,
+    DEFAULT_PORT,
+    DEFAULT_SCHEME,
+    DOOR_CHANNEL,
+    SCHEME_HTTP,
+    SCHEME_HTTPS,
+)
 
 DEFAULT_USERNAME: Final = "adminapp2"
 REQUEST_TIMEOUT: Final = 10
 _HEX_64 = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def normalize_scheme(value: object) -> str:
+    """Return a supported URL scheme, defaulting to plain HTTP for legacy entries."""
+    if isinstance(value, str):
+        scheme = value.strip().lower()
+        if scheme in (SCHEME_HTTP, SCHEME_HTTPS):
+            return scheme
+    return DEFAULT_SCHEME
+
+
+def resolve_endpoint(config: Mapping[str, Any]) -> tuple[str, int]:
+    """Return the configured (scheme, port), preserving old HTTP-only entries."""
+    scheme = normalize_scheme(config.get(CONF_SCHEME))
+    default_port = (
+        DEFAULT_HTTPS_PORT if scheme == SCHEME_HTTPS else DEFAULT_PORT
+    )
+    try:
+        port = int(config.get(CONF_PORT) or default_port)
+    except (TypeError, ValueError):
+        port = default_port
+    if not 1 <= port <= 65535:
+        port = default_port
+    return scheme, port
+
+
+def configuration_url(config: Mapping[str, Any]) -> str:
+    """Return the device web URL for the configured local endpoint."""
+    scheme, port = resolve_endpoint(config)
+    host = config[CONF_HOST]
+    default_port = (
+        DEFAULT_HTTPS_PORT if scheme == SCHEME_HTTPS else DEFAULT_PORT
+    )
+    if port == default_port:
+        return f"{scheme}://{host}/"
+    return f"{scheme}://{host}:{port}/"
 
 
 class VimarError(Exception):
@@ -69,22 +116,37 @@ class VimarClient:
         host: str,
         auth_code: str,
         port: int = DEFAULT_PORT,
+        scheme: str = DEFAULT_SCHEME,
     ) -> None:
         """Initialize the client."""
         self._session = session
-        self._url = f"http://{host}:{port}/tdkcgi"
+        self._host = host
+        self._port = int(port)
+        self._scheme = normalize_scheme(scheme)
+        self._url = f"{self._scheme}://{self._host}:{self._port}/tdkcgi"
         self._password = encode_device_password(auth_code)
+
+    @property
+    def url(self) -> str:
+        """Return the local CGI URL used by this client."""
+        return self._url
 
     async def _post(self, command: str, content: str = "") -> ET.Element:
         """POST one command and return the parsed XML envelope."""
         data = build_envelope(self._password, command, content)
         timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+        # Doorbells use a self-signed certificate on their local HTTPS CGI.
+        # Disable verification only for this local device request.
+        request_kwargs: dict[str, Any] = {}
+        if self._scheme == SCHEME_HTTPS:
+            request_kwargs["ssl"] = False
         async with asyncio.timeout(REQUEST_TIMEOUT + 2):
             async with self._session.post(
                 self._url,
                 data=data,
                 timeout=timeout,
                 headers={"Content-Type": "application/xml;charset=utf-8"},
+                **request_kwargs,
             ) as response:
                 if response.status == 401:
                     raise VimarError("401")

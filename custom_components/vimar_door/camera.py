@@ -13,13 +13,12 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
-    CONF_HOST,
     CONF_NAME,
     CONF_STREAM_URL,
     CONF_TWO_WAY,
     DOMAIN,
 )
-from .api import VimarClient
+from .api import VimarClient, configuration_url
 from .ports import entry_stream_url
 
 
@@ -58,7 +57,7 @@ class VimarDoorCamera(Camera):
             name=self._config[CONF_NAME],
             manufacturer="Vimar",
             model="VIEW Door (Qualvision)",
-            configuration_url=f"http://{self._config[CONF_HOST]}/",
+            configuration_url=configuration_url(self._config),
         )
         self._attr_camera_entity_capabilities = CameraEntityCapabilities(
             two_way_audio=bool(self._config.get(CONF_TWO_WAY, False))

@@ -57,6 +57,12 @@ The integration then:
 
 No auth code, stream key, RTSP URL or separate bridge installation is needed.
 
+Setup probes **HTTPS on port 443** first and falls back to **HTTP on port 80**
+for older doorbells. Newer models such as the Vimar K40960 only expose the
+local CGI over HTTPS with a self-signed certificate; that certificate is
+accepted for the local device connection only. The CGI protocol and port can
+be changed later in the integration options.
+
 If the account contains more than one doorbell, automatic selection is not
 supported yet; configure the doorbell manually or use an account with one
 doorbell.
