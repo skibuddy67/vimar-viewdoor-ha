@@ -2,11 +2,11 @@
   "domain": "vimar_door",
   "name": "Vimar VIEW Door",
   "codeowners": [
-    "@PirateTokenThemeSong"
+    "@skibuddy67"
   ],
   "config_flow": true,
-  "documentation": "https://github.com/PirateTokenThemeSong/viewdoor-re",
-  "issue_tracker": "https://github.com/PirateTokenThemeSong/viewdoor-re/issues",
+  "documentation": "https://github.com/skibuddy67/vimar-viewdoor-ha",
+  "issue_tracker": "https://github.com/skibuddy67/vimar-viewdoor-ha/issues",
   "dependencies": [
     "camera",
     "webhook"

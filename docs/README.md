@@ -36,7 +36,7 @@ doorbells may work, but they have not been verified.
 
 - Read [Troubleshooting](troubleshooting.md) first.
 - For a reproducible bug, open an issue on
-  [GitHub](https://github.com/PirateTokenThemeSong/viewdoor-re/issues) and
+  [GitHub](https://github.com/skibuddy67/vimar-viewdoor-ha/issues) and
   include the relevant Home Assistant and bridge logs.
 - Never paste authentication codes, cloud account files, passwords or
   webhook IDs into a public issue.
