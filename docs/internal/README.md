@@ -26,6 +26,7 @@ homeassistant/                  source/reference bridge modules
 bridge_tests/                   Offline bridge/audio/talk tests
 tests/                          HA integration tests
 tools/                          Discovery, probes and RE helpers
+assets/                         Project icon (icon.svg + PNG exports)
 docs/                           User documentation
 docs/internal/                  This technical reference
 ```
