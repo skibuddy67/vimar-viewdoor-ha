@@ -6,8 +6,11 @@ import asyncio
 import hashlib
 from xml.etree import ElementTree as ET
 
+import pytest
+
 from custom_components.vimar_door.api import (
     VimarClient,
+    VimarError,
     build_envelope,
     configuration_url,
     encode_device_password,
@@ -154,3 +157,76 @@ def test_default_client_stays_on_plain_http() -> None:
     url, kwargs = session.calls[0]
     assert url == "http://10.0.0.5:80/tdkcgi"
     assert "ssl" not in kwargs
+
+
+def test_open_door_records_success_and_error_history() -> None:
+    """Relay diagnostics capture raw responses without exposing the password."""
+    ok_session = _RecordingSession(
+        _FakeResponse(
+            "<envelope><body><error>0</error><content/></body></envelope>"
+        )
+    )
+    client = VimarClient(ok_session, "10.0.0.5", "ABCD1234")
+    asyncio.run(client.async_open_door(2))
+    history = client.relay_history
+    assert len(history) == 1
+    assert history[0]["ok"] is True
+    assert history[0]["locknumber"] == 2
+    assert history[0]["door_channel"] == 0
+    assert "[redacted]" in history[0]["request_content"]
+    assert "ABCD1234" not in history[0]["request_content"]
+    assert "<error>0</error>" in history[0]["raw_response"]
+
+    bad_raw = "<envelope><body><error>-10028</error></body></envelope>"
+    bad_client = VimarClient(
+        _RecordingSession(_FakeResponse(bad_raw)),
+        "10.0.0.5",
+        "ABCD1234",
+    )
+    with pytest.raises(VimarError) as err:
+        asyncio.run(bad_client.async_open_door(1))
+    assert err.value.code == "-10028"
+    assert err.value.raw == bad_raw
+    failed = bad_client.relay_history[0]
+    assert failed["ok"] is False
+    assert failed["device_error"] == "-10028"
+    assert failed["raw_response"] == bad_raw
+
+
+def test_diagnostic_command_reports_never_raise() -> None:
+    """XML/JSON raw command probes record responses and transport errors."""
+    xml_session = _RecordingSession(
+        _FakeResponse(
+            "<envelope><body><error>0</error><content><x>1</x>"
+            "</content></body></envelope>"
+        )
+    )
+    client = VimarClient(xml_session, "10.0.0.5", "ABCD1234")
+    report = asyncio.run(
+        client.async_xml_command_report("get.device.attachInfo")
+    )
+    assert report["ok"] is True
+    assert report["http_status"] == 200
+    assert "<x>1</x>" in report["raw_response"]
+
+    json_session = _RecordingSession(
+        _FakeResponse('{"body":{"error":0,"content":{"lock":[]}}}')
+    )
+    json_client = VimarClient(json_session, "10.0.0.5", "ABCD1234")
+    report = asyncio.run(
+        json_client.async_json_command_report("get.lock.status")
+    )
+    assert report["ok"] is True
+    assert report["device_error"] == 0
+    url, kwargs = json_session.calls[0]
+    assert url == "http://10.0.0.5:80/tdkcgi"
+    assert kwargs["headers"]["Content-Type"].startswith("application/json")
+
+    class _BrokenSession:
+        def post(self, url: str, **kwargs: object):
+            raise TimeoutError("timed out")
+
+    broken = VimarClient(_BrokenSession(), "10.0.0.5", "ABCD1234")
+    report = asyncio.run(broken.async_xml_command_report("get.product.info"))
+    assert report["ok"] is False
+    assert report["transport_error"] == "TimeoutError: timed out"

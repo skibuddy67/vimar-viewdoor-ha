@@ -19,6 +19,7 @@ custom_components/vimar_door/
   config_flow.py     one-step email/password/IP flow + options
   camera.py          camera entity + two_way_audio capability
   button.py          relay 1 / relay 2 buttons
+  diagnostics.py     read-only, copy-pasteable HA diagnostics report
   ports.py           free bridge port block scan
   const.py
   manifest.json      requires quii-helper
@@ -159,7 +160,11 @@ automation webhook. A managed installation uses the event trigger in the
 
 ## Testing without the doorbell
 
-* `tests/test_api.py` covers password encoding and the XML envelope.
+* `tests/test_api.py` covers password encoding, the XML/JSON envelopes,
+  relay history and read-only diagnostic probes.
+* `tests/test_diagnostics.py` covers the complete diagnostics report with
+  fake online, offline and half-configured devices (and verifies the auth
+  code never leaks).
 * `bridge_tests/` covers the always-on PCMA RTSP track, the route packet and
   the microphone forwarding (run `cd bridge_tests && pytest`).
 * Import checks can be run inside the HA container:

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
+from collections import deque
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Any, Final
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
@@ -68,9 +71,10 @@ def configuration_url(config: Mapping[str, Any]) -> str:
 class VimarError(Exception):
     """The device answered with an error (or an unparseable response)."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, raw: str | None = None) -> None:
         """Initialize the error."""
         self.code = code
+        self.raw = raw
         super().__init__(f"device error {code}")
 
 
@@ -99,6 +103,25 @@ def build_envelope(password: str, command: str, content: str = "") -> bytes:
     ).encode("utf-8")
 
 
+def build_json_envelope(
+    password: str, command: str, content: dict[str, Any] | None = None
+) -> bytes:
+    """Build the JSON envelope accepted by newer firmware on `/tdkcgi`."""
+    body: dict[str, Any] = {"command": command}
+    if content is not None:
+        body["content"] = content
+    payload = {
+        "body": body,
+        "header": {
+            "security": "username",
+            "username": DEFAULT_USERNAME,
+            "password": password,
+            "passwordencode": 1,
+        },
+    }
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
 def parse_error(root: ET.Element) -> str:
     """Return the `<error>` code, or `""` for success/no error element."""
     element = root.find(".//error")
@@ -117,6 +140,7 @@ class VimarClient:
         auth_code: str,
         port: int = DEFAULT_PORT,
         scheme: str = DEFAULT_SCHEME,
+        timeout: float = REQUEST_TIMEOUT,
     ) -> None:
         """Initialize the client."""
         self._session = session
@@ -125,42 +149,64 @@ class VimarClient:
         self._scheme = normalize_scheme(scheme)
         self._url = f"{self._scheme}://{self._host}:{self._port}/tdkcgi"
         self._password = encode_device_password(auth_code)
+        self._timeout = float(timeout)
+        self._relay_history: deque[dict[str, Any]] = deque(maxlen=10)
 
     @property
     def url(self) -> str:
         """Return the local CGI URL used by this client."""
         return self._url
 
-    async def _post(self, command: str, content: str = "") -> ET.Element:
-        """POST one command and return the parsed XML envelope."""
-        data = build_envelope(self._password, command, content)
-        timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+    @property
+    def relay_history(self) -> list[dict[str, Any]]:
+        """Return the most recent relay attempts (oldest first)."""
+        return list(self._relay_history)
+
+    async def _send(self, payload: bytes, content_type: str) -> tuple[int, str]:
+        """POST one raw payload and return (HTTP status, response text)."""
+        timeout = aiohttp.ClientTimeout(total=self._timeout)
         # Doorbells use a self-signed certificate on their local HTTPS CGI.
         # Disable verification only for this local device request.
         request_kwargs: dict[str, Any] = {}
         if self._scheme == SCHEME_HTTPS:
             request_kwargs["ssl"] = False
-        async with asyncio.timeout(REQUEST_TIMEOUT + 2):
+        async with asyncio.timeout(self._timeout + 2):
             async with self._session.post(
                 self._url,
-                data=data,
+                data=payload,
                 timeout=timeout,
-                headers={"Content-Type": "application/xml;charset=utf-8"},
+                headers={"Content-Type": content_type},
                 **request_kwargs,
             ) as response:
-                if response.status == 401:
-                    raise VimarError("401")
-                response.raise_for_status()
                 text = await response.text()
+                return response.status, text
+
+    async def _post_raw(
+        self, command: str, content: str = ""
+    ) -> tuple[ET.Element, str]:
+        """POST one XML command and return (parsed root, raw response)."""
+        data = build_envelope(self._password, command, content)
+        status, text = await self._send(
+            data, "application/xml;charset=utf-8"
+        )
+        if status == 401:
+            raise VimarError("401", raw=text)
+        if status >= 400:
+            raise VimarError(f"http-{status}", raw=text)
 
         try:
             root = ET.fromstring(text)
         except ET.ParseError as err:
-            raise VimarError("invalid-xml") from err
+            raise VimarError("invalid-xml", raw=text) from err
 
         code = parse_error(root)
         if code not in ("", "0"):
-            raise VimarError(code)
+            raise VimarError(code, raw=text)
+        return root, text
+
+    async def _post(self, command: str, content: str = "") -> ET.Element:
+        """POST one command and return the parsed XML envelope."""
+        root, _ = await self._post_raw(command, content)
         return root
 
     async def async_validate(self) -> str:
@@ -171,9 +217,105 @@ class VimarClient:
 
     async def async_open_door(self, locknumber: int) -> None:
         """Fire one physical relay (1 or 2)."""
+        lock = int(locknumber)
         content = (
             f"<door>{DOOR_CHANNEL}</door>"
-            f"<locknumber>{int(locknumber)}</locknumber>"
+            f"<locknumber>{lock}</locknumber>"
             f"<password>{escape(self._password)}</password>"
         )
-        await self._post("set.device.opendoor", content)
+        record: dict[str, Any] = {
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "locknumber": lock,
+            "door_channel": DOOR_CHANNEL,
+            "request_content": (
+                f"<door>{DOOR_CHANNEL}</door><locknumber>{lock}</locknumber>"
+                "<password>[redacted]</password>"
+            ),
+        }
+        try:
+            _, raw = await self._post_raw("set.device.opendoor", content)
+        except VimarError as err:
+            record.update(ok=False, device_error=err.code, raw_response=err.raw)
+            self._relay_history.append(record)
+            raise
+        except Exception as err:  # noqa: BLE001 - recorded then re-raised
+            record.update(
+                ok=False,
+                transport_error=f"{type(err).__name__}: {err}",
+            )
+            self._relay_history.append(record)
+            raise
+        record.update(ok=True, device_error="0", raw_response=raw)
+        self._relay_history.append(record)
+
+    async def async_xml_command_report(
+        self, command: str, content: str = ""
+    ) -> dict[str, Any]:
+        """Run a read-only command for diagnostics without ever raising."""
+        result: dict[str, Any] = {
+            "command": command,
+            "endpoint": self._url,
+            "ok": False,
+            "http_status": None,
+            "device_error": None,
+            "raw_response": None,
+        }
+        try:
+            status, text = await self._send(
+                build_envelope(self._password, command, content),
+                "application/xml;charset=utf-8",
+            )
+        except Exception as err:  # noqa: BLE001 - diagnostics must not fail
+            result["transport_error"] = f"{type(err).__name__}: {err}"
+            return result
+
+        result["http_status"] = status
+        result["raw_response"] = text
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError:
+            result["parse_error"] = "invalid-xml"
+            return result
+
+        code = parse_error(root)
+        result["device_error"] = code or None
+        result["ok"] = status == 200 and code in ("", "0")
+        return result
+
+    async def async_json_command_report(
+        self, command: str, content: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Run a read-only JSON CGI command for diagnostics without raising."""
+        result: dict[str, Any] = {
+            "command": command,
+            "endpoint": self._url,
+            "ok": False,
+            "http_status": None,
+            "device_error": None,
+            "raw_response": None,
+        }
+        try:
+            status, text = await self._send(
+                build_json_envelope(self._password, command, content),
+                'application/json; charset="UTF-8"',
+            )
+        except Exception as err:  # noqa: BLE001 - diagnostics must not fail
+            result["transport_error"] = f"{type(err).__name__}: {err}"
+            return result
+
+        result["http_status"] = status
+        result["raw_response"] = text
+        try:
+            data = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            result["parse_error"] = "invalid-json"
+            return result
+
+        body = data.get("body") if isinstance(data, dict) else None
+        if isinstance(body, dict):
+            error = body.get("error")
+            result["device_error"] = error
+            result["ok"] = status == 200 and str(error) == "0"
+        else:
+            result["parse_error"] = "missing-json-body"
+        return result

@@ -3,6 +3,31 @@
 Start with the bridge status and the Home Assistant logs. Most problems are
 visible in one of those places.
 
+## Diagnostics report
+
+The integration includes a built-in diagnostics download for bug reports. It
+is generated even when the doorbell is offline, setup failed or the entry is
+not loaded, and it never includes the auth code, passwords, cloud account
+files or the stream key.
+
+1. Open **Settings → Devices & services → Vimar VIEW Door**.
+2. Open the three-dot menu on the integration entry and choose
+   **Download diagnostics**.
+3. Open the downloaded JSON file, copy its full contents and attach it to the
+   issue or paste it into the report.
+
+For relay or door-opening problems, reload the integration, press each relay
+button once, then download the diagnostics again so the last device responses
+are included. The report contains:
+
+- integration, Home Assistant, Python, OS and config details (secrets
+  redacted);
+- the doorbell's raw XML responses for product, firmware, network, ability,
+  channel/lock tree (`get.device.attachInfo`), status and related read-only
+  commands, plus the newer JSON `get.lock.status` response when supported;
+- alternate HTTP/HTTPS endpoint probes;
+- the managed bridge `/status` JSON and recent relay button attempts.
+
 ## Bridge status
 
 The status port is the bridge's RTSP port **+ 2**, so it is `8558` only when the
@@ -174,11 +199,16 @@ Never post these in a public issue or commit:
 - the doorbell out-auth-code;
 - the 32-byte stream key;
 - `cloud-account.json`;
-- the webhook ID or URL;
-- full diagnostics that contain account or device identifiers.
+- the webhook ID or URL.
+
+The integration's **Download diagnostics** report is built to exclude all of
+the above. It does include firmware, local network/device details and raw
+doorbell responses, so review it if your device name or network details are
+sensitive.
 
 When reporting a problem, describe the symptom, the bridge `/status` fields
 that are relevant, and the Home Assistant error message with secrets removed.
+Attach the diagnostics JSON for device-specific problems.
 
 ## Related
 
