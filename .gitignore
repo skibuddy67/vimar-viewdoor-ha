@@ -8,3 +8,5 @@ __pycache__/
 homeassistant/*.local.yaml
 homeassistant/*.local.yml
 *.real.jpg
+# icon source cache (see tools/make_icon.py)
+original.png
