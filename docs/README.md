@@ -30,12 +30,15 @@ An advanced/legacy deployment can still use a separate RTSP bridge; see
 
 The integration was developed and tested on a **Vimar VIEW Door** doorbell
 based on the Qualvision QVII platform, model **Elvox IDS9457W**. Other QVII
-doorbells may work, but they have not been verified.
+doorbells may work, but they have not been verified. See the
+[compatibility table](https://github.com/skibuddy67/vimar-viewdoor-ha#compatibility)
+in the README for reported models and feature status, and
+[Contributing](https://github.com/skibuddy67/vimar-viewdoor-ha/blob/main/CONTRIBUTING.md)
+for how to report your model.
 
 ## Getting help
 
 - Read [Troubleshooting](troubleshooting.md) first.
-- For a reproducible bug, open an issue on
 - For a reproducible bug, open an issue on
   [GitHub](https://github.com/skibuddy67/vimar-viewdoor-ha/issues)
   and include the relevant Home Assistant and bridge logs. The integration's
