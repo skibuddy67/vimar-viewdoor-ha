@@ -12,8 +12,13 @@ you enter during setup. They are not fixed in the integration.
 | Entity | Purpose |
 |--------|---------|
 | `camera.<name>` | Live video and the two-way-audio dialog |
-| `button.<name>` | Relay 2 (normally the pedestrian gate) |
-| `button.<name>_relay_1` | Relay 1 (the second output) |
+| `button.<name>_relay_1` | Relay 1 |
+| `button.<name>_relay_2` | Relay 2 |
+
+Both buttons are named `<name> (relay 1)` and `<name> (relay 2)`. Entities
+created by an older version keep their existing entity IDs (for example
+`button.<name>` for relay 2), so existing dashboards and automations continue
+to work; only the display names change.
 
 The relay mapping is the doorbell's physical output numbering; check which
 gate opens before relying on a button.

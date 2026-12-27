@@ -33,7 +33,7 @@ async def async_setup_entry(
                 entry,
                 client,
                 locknumber=RELAY_2,
-                name=base_name,
+                name=f"{base_name} (relay 2)",
                 icon="mdi:gate",
             ),
             VimarDoorButton(
