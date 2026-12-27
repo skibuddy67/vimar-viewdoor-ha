@@ -256,9 +256,20 @@ async def _probe_alternate_endpoints(
     host: str,
     auth_code: str,
     configured: tuple[str, int],
-) -> list[dict[str, Any]]:
-    """Probe the standard HTTPS/HTTP endpoints for comparison."""
-    results: list[dict[str, Any]] = []
+    configured_result: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Probe the other standard endpoint and retry failed commands there.
+
+    Some firmware builds accept read-only commands over HTTPS but reject
+    them with ``error -1`` over legacy HTTP (or vice versa). Every failed or
+    skipped command from the configured endpoint is retried on each alternate
+    endpoint that answers ``get.product.info``.
+    """
+    probes: list[dict[str, Any]] = []
+    retries: list[dict[str, Any]] = []
+    configured_xml = configured_result.get("xml_commands", {})
+    configured_json = configured_result.get("json_commands", {})
+
     for scheme, port in (
         (SCHEME_HTTPS, DEFAULT_HTTPS_PORT),
         (SCHEME_HTTP, DEFAULT_PORT),
@@ -274,25 +285,92 @@ async def _probe_alternate_endpoints(
             timeout=PROBE_TIMEOUT,
         )
         try:
-            report = await probe.async_xml_command_report(
+            product = await probe.async_xml_command_report(
                 "get.product.info"
             )
         except Exception as err:  # noqa: BLE001 - keep other probes
-            report = {"transport_error": _error_text(err)}
-        results.append(
+            product = {"transport_error": _error_text(err)}
+        probes.append(
             {
                 "scheme": scheme,
                 "port": port,
-                "url": report.get("endpoint"),
-                "ok": report.get("ok"),
-                "http_status": report.get("http_status"),
-                "device_error": report.get("device_error"),
-                "parse_error": report.get("parse_error"),
-                "transport_error": report.get("transport_error"),
-                "raw_response": report.get("raw_response"),
+                "url": product.get("endpoint") or probe.url,
+                "ok": product.get("ok"),
+                "http_status": product.get("http_status"),
+                "device_error": product.get("device_error"),
+                "parse_error": product.get("parse_error"),
+                "transport_error": product.get("transport_error"),
+                "raw_response": product.get("raw_response"),
             }
         )
-    return results
+        if not product.get("ok"):
+            continue
+
+        xml_retry = [
+            command
+            for command in XML_COMMANDS
+            if not (configured_xml.get(command) or {}).get("ok")
+        ]
+        json_retry = [
+            command
+            for command in JSON_COMMANDS
+            if not (configured_json.get(command) or {}).get("ok")
+        ]
+        if not xml_retry and not json_retry:
+            continue
+
+        retry_client = VimarClient(
+            session,
+            host,
+            auth_code,
+            port,
+            scheme,
+            timeout=DIAGNOSTIC_TIMEOUT,
+        )
+        retry_result: dict[str, Any] = {
+            "scheme": scheme,
+            "port": port,
+            "url": retry_client.url,
+            "xml_commands": {},
+            "json_commands": {},
+            "skipped_commands": {},
+        }
+        reachable = True
+        for index, command in enumerate(xml_retry):
+            if command == "get.product.info":
+                report = product
+            else:
+                try:
+                    report = await retry_client.async_xml_command_report(
+                        command
+                    )
+                except Exception as err:  # noqa: BLE001 - keep report
+                    report = {"transport_error": _error_text(err)}
+            retry_result["xml_commands"][command] = report
+            if report.get("transport_error"):
+                reachable = False
+                for rest in xml_retry[index + 1 :]:
+                    retry_result["skipped_commands"][rest] = (
+                        "endpoint unreachable"
+                    )
+                break
+
+        if reachable:
+            for command in json_retry:
+                try:
+                    report = await retry_client.async_json_command_report(
+                        command
+                    )
+                except Exception as err:  # noqa: BLE001 - keep report
+                    report = {"transport_error": _error_text(err)}
+                retry_result["json_commands"][command] = report
+        else:
+            for command in json_retry:
+                retry_result["skipped_commands"][command] = (
+                    "endpoint unreachable"
+                )
+        retries.append(retry_result)
+    return probes, retries
 
 
 async def _collect_device_info(
@@ -351,13 +429,14 @@ async def _collect_device_info(
             result["skipped_commands"][command] = "endpoint unreachable"
 
     try:
-        result["alternate_endpoints"] = await _probe_alternate_endpoints(
-            session, host, auth_code, (scheme, port)
+        probes, retries = await _probe_alternate_endpoints(
+            session, host, auth_code, (scheme, port), result
         )
+        result["alternate_endpoints"] = probes
+        result["endpoint_retries"] = retries
     except Exception as err:  # noqa: BLE001 - keep the collected responses
-        result["alternate_endpoints"] = [
-            {"error": _error_text(err)}
-        ]
+        result["alternate_endpoints"] = [{"error": _error_text(err)}]
+        result["endpoint_retries"] = []
     return result
 
 
@@ -385,8 +464,9 @@ async def _build_report(
         "bridge": {},
         "relay_history": [],
         "relay_history_note": (
-            "Only relay button presses performed after the integration was "
-            "last reloaded are shown here."
+            "Reload the integration, press each relay button once in Home "
+            "Assistant, then download diagnostics again to capture each "
+            "set.device.opendoor response."
         ),
     }
 

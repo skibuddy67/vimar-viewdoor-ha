@@ -25,7 +25,8 @@ are included. The report contains:
 - the doorbell's raw XML responses for product, firmware, network, ability,
   channel/lock tree (`get.device.attachInfo`), status and related read-only
   commands, plus the newer JSON `get.lock.status` response when supported;
-- alternate HTTP/HTTPS endpoint probes;
+- alternate HTTP/HTTPS endpoint probes, and a retry of every failed/skipped
+  command on the other endpoint when it answers;
 - the managed bridge `/status` JSON and recent relay button attempts.
 
 ## Bridge status

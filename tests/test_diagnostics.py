@@ -103,6 +103,42 @@ class _FakeSession:
         return _FakeResponse(200, json.dumps(BRIDGE_STATUS))
 
 
+class _HttpLegacySession(_FakeSession):
+    """Answer commands with error -1 over HTTP 80; HTTPS 443 works."""
+
+    def post(self, url: str, **kwargs: object) -> _FakeResponse:
+        payload = kwargs.get("data", b"")
+        headers = kwargs.get("headers", {})
+        content_type = ""
+        if isinstance(headers, dict):
+            content_type = str(headers.get("Content-Type", ""))
+        raw = payload.decode() if isinstance(payload, bytes) else str(payload)
+        self.requests.append((url, content_type, raw))
+        legacy = ":80/" in url
+        if content_type.startswith("application/json"):
+            if legacy:
+                return _FakeResponse(
+                    200, json.dumps({"body": {"error": -1, "content": {}}})
+                )
+            command = json.loads(raw)["body"]["command"]
+            if command == "get.lock.status":
+                return _FakeResponse(200, json.dumps(LOCK_JSON))
+            return _FakeResponse(200, json.dumps({"body": {"error": 0}}))
+        root = ET.fromstring(raw)
+        command = root.findtext(".//command")
+        if legacy and command != "get.product.info":
+            return _FakeResponse(
+                200,
+                "<envelope><body><error>-1</error><content/>"
+                "</body></envelope>",
+            )
+        if command == "get.product.info":
+            return _FakeResponse(200, PRODUCT_XML)
+        if command == "get.device.attachInfo":
+            return _FakeResponse(200, ATTACH_XML)
+        return _FakeResponse(200, GENERIC_XML)
+
+
 class _OfflineSession:
     def post(self, url: str, **kwargs: object):
         raise OSError("doorbell unreachable")
@@ -168,7 +204,7 @@ def test_diagnostics_report_collects_device_bridge_and_history(
     )
     serialized = json.dumps(report)
 
-    assert report["environment"]["integration_version"] == "0.5.1"
+    assert report["environment"]["integration_version"] == "0.5.2"
     assert report["config"]["resolved_scheme"] == "https"
     assert report["config"]["resolved_port"] == 443
     assert report["config"]["auth_code"] == {
@@ -201,6 +237,7 @@ def test_diagnostics_report_collects_device_bridge_and_history(
     ]
     assert report["bridge"]["status"]["status"] == BRIDGE_STATUS
     assert report["bridge"]["process_running"] is True
+    assert report["device"]["endpoint_retries"] == []
 
 
 def test_diagnostics_report_always_returns_when_everything_is_offline(
@@ -219,7 +256,7 @@ def test_diagnostics_report_always_returns_when_everything_is_offline(
     serialized = json.dumps(report)
 
     assert report["config"]["host"] == "10.0.0.5"
-    assert report["environment"]["integration_version"] == "0.5.1"
+    assert report["environment"]["integration_version"] == "0.5.2"
     product = report["device"]["xml_commands"]["get.product.info"]
     assert product["ok"] is False
     assert product["transport_error"] == "OSError: doorbell unreachable"
@@ -235,6 +272,45 @@ def test_diagnostics_report_always_returns_when_everything_is_offline(
     assert "transport_error" in report["bridge"]["status"]
     assert report["bridge"]["managed"] is True
     assert "ABCD1234" not in serialized
+
+
+def test_diagnostics_retries_failed_commands_on_other_endpoint(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A legacy HTTP entry retries rejected commands over working HTTPS 443."""
+    session = _HttpLegacySession()
+    monkeypatch.setattr(
+        diagnostics, "async_get_clientsession", lambda hass: session
+    )
+    report = asyncio.run(
+        diagnostics.async_get_config_entry_diagnostics(
+            _hass(tmp_path),
+            _entry(data={CONF_SCHEME: "http", CONF_PORT: 80}),
+        )
+    )
+    device = report["device"]
+    assert device["xml_commands"]["get.device.attachInfo"]["ok"] is False
+    assert device["xml_commands"]["get.device.attachInfo"]["device_error"] == "-1"
+    assert device["json_commands"]["get.lock.status"]["ok"] is False
+    https_probe = [
+        probe
+        for probe in device["alternate_endpoints"]
+        if probe["scheme"] == "https"
+    ]
+    assert https_probe and https_probe[0]["ok"] is True
+
+    retries = device["endpoint_retries"]
+    assert len(retries) == 1
+    retry = retries[0]
+    assert (retry["scheme"], retry["port"]) == ("https", 443)
+    assert retry["xml_commands"]["get.device.attachInfo"]["ok"] is True
+    assert (
+        retry["xml_commands"]["get.device.attachInfo"]["raw_response"]
+        == ATTACH_XML
+    )
+    assert retry["json_commands"]["get.lock.status"]["ok"] is True
+    # product.info already succeeded on HTTP, so it was not retried.
+    assert "get.product.info" not in retry["xml_commands"]
 
 
 def test_diagnostics_report_without_auth_code_never_raises(
