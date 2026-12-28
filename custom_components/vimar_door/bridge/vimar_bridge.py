@@ -55,7 +55,20 @@ from urllib.parse import urlsplit
 import quii_helper.camera.streaming.rtsp as camera_rtsp
 import quii_helper.streaming.rtsp.server as rtsp_server
 from quii_helper import AutonomousConfig, Camera, CameraStreamCredentials
+from quii_helper.camera.connection.session import CameraConnector
+from quii_helper.media.audio import CameraAudioFrame
 from quii_helper.media.audio.g711 import decode_g711, encode_g711
+from quii_helper.media.frames.assembler_state import (
+    KEY_FRAME_TAGS,
+    MEDIA_PACKET_TYPES,
+    access_unit_from_frame,
+    frame_info_from_parsed_frame,
+)
+from quii_helper.protocols.quii.live_envelope import (
+    build_live_play_packet_from_body,
+)
+from quii_helper.protocols.tcp.live.session import LanTcpSession
+from quii_helper.streaming.h264 import H264LiveAssembler
 from quii_helper.streaming.rtp.g711 import G711Format
 from quii_helper.streaming.rtsp import RtspH264Server
 from quii_helper.streaming.rtsp.client import RtspClient
@@ -109,6 +122,9 @@ GO2RTC_SRC = os.environ.get("GO2RTC_SRC", "").strip()
 MAX_SESSION = float(os.environ.get("MAX_SESSION_SECONDS", "60"))
 BLOCK_HOLD = float(os.environ.get("BLOCK_HOLD_SECONDS", "20"))
 UNBLOCK_IDLE = float(os.environ.get("UNBLOCK_IDLE_SECONDS", "15"))
+RELAY_READY_TIMEOUT = float(os.environ.get("RELAY_READY_TIMEOUT", "8"))
+RELAY_HOLD_TIMEOUT = float(os.environ.get("RELAY_HOLD_SECONDS", "15"))
+MONITOR_INTERVAL = float(os.environ.get("MONITOR_INTERVAL_SECONDS", "2"))
 DISABLED_H264 = os.environ.get("DISABLED_H264", "/config/vimar/disabled.h264")
 MAX_CLIENTS = int(os.environ.get("MAX_CLIENTS", "64"))
 DEVICE_HOST = os.environ.get("CAMERA_DEVICE_HOST", "192.168.1.50")
@@ -210,7 +226,12 @@ class AlwaysAudioRtspServer(RtspH264Server):
     def publish_audio(self, frame) -> None:
         # Preview E3 and the talk-channel reader can publish concurrently.
         with self._audio_publish_lock:
-            self._publish_audio(frame)
+            try:
+                self._publish_audio(frame)
+            except Exception as exc:  # keep video alive on a bad audio frame
+                self.audio_error = f"{type(exc).__name__}: {exc}"
+                if self.audio_frames == 0:
+                    log(f"audio frame dropped: {self.audio_error}")
 
     def _publish_audio(self, frame) -> None:
         if not self._running:
@@ -218,16 +239,205 @@ class AlwaysAudioRtspServer(RtspH264Server):
         frame = self._as_alaw(frame)
         if frame is None:
             return
-        try:
-            super().publish_audio(frame)
-        except Exception as exc:  # keep video alive on a bad audio frame
-            self.audio_error = f"{type(exc).__name__}: {exc}"
-            if self.audio_frames == 0:
-                log(f"audio frame dropped: {self.audio_error}")
-            return
+        super().publish_audio(frame)
         if self.audio_frames == 0:
             log("audio: first E3 frame received (PCMA/8000 mono)")
         self.audio_frames += 1
+
+
+class GuardedLiveAssembler(H264LiveAssembler):
+    """H.264 assembler that drops malformed E3 audio without killing video.
+
+    quii-helper validates/constructs the audio frame inside ``feed_message``
+    before calling the audio sink. Some firmware emits E3 packets with zero
+    sample rate/channel fields or an invalid millisecond value; raising there
+    stops the whole preview producer. Keep video alive and record the audio
+    error on the RTSP server instead.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.audio_dropped = 0
+        self.audio_coerced = 0
+        self.video_fallback_publishes = 0
+
+    def _report_audio_error(self, message: str) -> None:
+        sink = self.audio_sink
+        owner = getattr(sink, "__self__", None)
+        if owner is not None and getattr(owner, "audio_error", None) is None:
+            try:
+                owner.audio_error = message
+            except Exception:  # noqa: BLE001
+                pass
+        if self.audio_dropped == 1:
+            log(f"audio frame dropped: {message}")
+
+    def _audio_frame(self, frame):
+        try:
+            return CameraAudioFrame.from_cpacket(frame)
+        except ValueError as exc:
+            # A zero channel count is a known Qualvision quirk for mono G.711;
+            # repair that single field when the rest of the metadata is valid.
+            if (
+                frame.get("channels") == 0
+                and frame.get("sample_rate") == 8000
+                and frame.get("codec") in (4, 5)
+                and 0 <= int(frame.get("frame_ms", -1)) < 1000
+            ):
+                patched = dict(frame)
+                patched["channels"] = 1
+                try:
+                    audio = CameraAudioFrame.from_cpacket(patched)
+                except ValueError as exc2:
+                    self.audio_dropped += 1
+                    self._report_audio_error(f"{type(exc2).__name__}: {exc2}")
+                    return None
+                self.audio_coerced += 1
+                return audio
+            self.audio_dropped += 1
+            self._report_audio_error(f"{type(exc).__name__}: {exc}")
+            return None
+
+    def feed_message(self, decoded):
+        header = decoded.get("header")
+        if header is None or header.packet_type not in MEDIA_PACKET_TYPES:
+            return []
+        payload = decoded.get("payload", b"")
+        if not isinstance(payload, bytes):
+            return []
+        access_units = []
+        for frame in self.packer.feed(payload):
+            if frame["frame_tag"] == 0xE3:
+                if self.audio_frame_observer is not None:
+                    try:
+                        self.audio_frame_observer(frame)
+                    except Exception as exc:  # noqa: BLE001
+                        self._report_audio_error(f"{type(exc).__name__}: {exc}")
+                if self.audio_sink is not None:
+                    audio = self._audio_frame(frame)
+                    if audio is not None:
+                        try:
+                            self.audio_sink(audio)
+                        except Exception as exc:  # noqa: BLE001
+                            self.audio_dropped += 1
+                            self._report_audio_error(
+                                f"{type(exc).__name__}: {exc}"
+                            )
+                        else:
+                            self.audio_frame_count += 1
+            if self.wait_for_keyframe:
+                if frame["frame_tag"] not in KEY_FRAME_TAGS:
+                    continue
+                self.wait_for_keyframe = False
+            self.frame_count += 1
+            self.frame_info.append(frame_info_from_parsed_frame(frame))
+            access_unit = access_unit_from_frame(frame)
+            if not access_unit:
+                continue
+            self.access_unit_count += 1
+            access_units.append(access_unit)
+            if self.frame_sink is not None:
+                try:
+                    self.frame_sink(access_unit, frame)
+                except Exception as exc:  # noqa: BLE001 - keep video alive
+                    self.video_fallback_publishes += 1
+                    if self.video_fallback_publishes == 1:
+                        log(
+                            "video timestamp sink failed; "
+                            f"falling back ({type(exc).__name__}: {exc})"
+                        )
+                    if self.sink is not None:
+                        try:
+                            self.sink(access_unit)
+                        except Exception as exc2:  # noqa: BLE001
+                            if self.video_fallback_publishes == 1:
+                                log(
+                                    "video publish failed: "
+                                    f"{type(exc2).__name__}: {exc2}"
+                                )
+            elif self.sink is not None:
+                try:
+                    self.sink(access_unit)
+                except Exception as exc:  # noqa: BLE001
+                    self.video_fallback_publishes += 1
+                    if self.video_fallback_publishes == 1:
+                        log(
+                            "video publish failed: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+        return access_units
+
+
+class TeardownLanTcpSession(LanTcpSession):
+    """QVII LAN session that sends the native stream teardown before closing.
+
+    The stock quii-helper session closes the socket immediately. Sending the
+    native type-7 teardown (empty body, SHA256/AES envelope) tells the
+    doorbell to release its single video session and monitor/call state right
+    away instead of waiting for a device-side inactivity timeout.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        self._io_lock = threading.RLock()
+        self._closing = threading.Event()
+        self.teardown_sent = False
+        self.teardown_error_type = None
+        super().__init__(*args, **kwargs)
+
+    def open(self):
+        with self._io_lock:
+            if self._closing.is_set():
+                raise RuntimeError("Video session is stopping")
+            return super().open()
+
+    def recv_message(self, *, timeout=1.0):
+        with self._io_lock:
+            if self._closing.is_set():
+                raise RuntimeError("Video session is stopping")
+            return super().recv_message(timeout=min(timeout, 1.0))
+
+    def _maybe_send_keepalive(self):
+        with self._io_lock:
+            if not self._closing.is_set() and not self._closed.is_set():
+                super()._maybe_send_keepalive()
+
+    def close(self):
+        self._closing.set()
+        with self._io_lock:
+            if self._closed.is_set():
+                return
+            try:
+                if self._opened and getattr(
+                    self._client, "crypto_mode", 2
+                ) == 2:
+                    self._client.transport.set_timeout(1.0)
+                    packet = build_live_play_packet_from_body(
+                        b"",
+                        packet_type=7,
+                        play_param=0,
+                        crypto_mode=2,
+                        sha_mode=1,
+                        key=self._key,
+                        encrypt=True,
+                    )[2]
+                    self._client.transport.send_all(packet)
+                    self.teardown_sent = True
+            except Exception as exc:  # noqa: BLE001 - always release socket
+                self.teardown_error_type = type(exc).__name__
+            finally:
+                super().close()
+
+
+class TeardownConnector(CameraConnector):
+    """Camera connector whose LAN sessions send the native teardown."""
+
+    def create_lan_session(self, *, channel=None):
+        config = (
+            self.config
+            if channel is None
+            else replace(self.config, channel=channel)
+        )
+        return TeardownLanTcpSession(config)
 
 
 class NoWaitRtspClient(RtspClient):
@@ -410,6 +620,7 @@ class NoWaitRtspClient(RtspClient):
 
 # CameraRtspStream instantiates the class from its own module namespace.
 camera_rtsp.RtspH264Server = AlwaysAudioRtspServer
+camera_rtsp.H264LiveAssembler = GuardedLiveAssembler
 # RtspH264Server._accept_loop looks up RtspClient in its own module.
 rtsp_server.RtspClient = NoWaitRtspClient
 
@@ -451,6 +662,13 @@ class Bridge:
         self.key_refresh_error = None
         self.key_lock = threading.Lock()
         self.ring_watcher = None
+        self.relay_lock = threading.RLock()
+        self.relay_stream = None
+        self.relay_owned = False
+        self.relay_started_at = 0.0
+        self.relay_prepares = 0
+        self.relay_releases = 0
+        self.relay_last_error = None
 
     # -- session management ------------------------------------------------
     def _spawn(self):
@@ -470,6 +688,13 @@ class Bridge:
             auth_code=saved.auth_code,
             status=lambda m: log(f"[quii] {m}"),
         )
+        try:
+            camera.connector = TeardownConnector(camera.config)
+        except Exception as exc:  # noqa: BLE001 - keep stock close fallback
+            log(
+                "session teardown adapter unavailable: "
+                f"{type(exc).__name__}: {exc}"
+            )
         stream = camera.serve_rtsp(
             host=INNER_HOST,
             port=INNER_PORT,
@@ -581,6 +806,10 @@ class Bridge:
             self.stopping = True
             self.last_reason = reason
             stream, self.session = self.session, None
+            if self.relay_stream is stream:
+                self.relay_stream = None
+                self.relay_owned = False
+                self.relay_started_at = 0.0
         log(f"closing doorbell session ({reason})")
         if self.talk_server is not None:
             self.talk_server.stop_route()
@@ -653,6 +882,138 @@ class Bridge:
                 return
         self._close_session("idle", drop_clients=False)
 
+    # -- relay session control ---------------------------------------------
+    def prepare_relay(self, timeout: float | None = None) -> dict:
+        """Open or share the single QVII session before a relay command.
+
+        The returned session is only released by ``release_relay`` when this
+        call created it and no RTSP viewer is using it.
+        """
+        wait_ready = (
+            RELAY_READY_TIMEOUT if timeout is None else max(0.0, float(timeout))
+        )
+        with self.relay_lock:
+            with self.cond:
+                if self.shutdown.is_set():
+                    self.relay_last_error = "bridge shutting down"
+                    return {
+                        "ok": False,
+                        "ready": False,
+                        "owned": False,
+                        "error": self.relay_last_error,
+                    }
+                stop_deadline = time.monotonic() + COOLDOWN + STOP_TIMEOUT + 5.0
+                while (
+                    self.stopping
+                    and not self.shutdown.is_set()
+                    and time.monotonic() < stop_deadline
+                ):
+                    self.cond.wait(0.05)
+                if self.stopping:
+                    self.relay_last_error = (
+                        "previous doorbell session is still closing"
+                    )
+                    return {
+                        "ok": False,
+                        "ready": False,
+                        "owned": False,
+                        "error": self.relay_last_error,
+                    }
+                existing = self.session
+                owned = existing is None
+                if existing is None:
+                    if self.next_attempt_at - time.monotonic() > 0:
+                        self.relay_last_error = (
+                            self.last_error or "doorbell session in backoff"
+                        )
+                        return {
+                            "ok": False,
+                            "ready": False,
+                            "owned": False,
+                            "error": self.relay_last_error,
+                        }
+                    stream = self.ensure_started()
+                    if stream is None:
+                        self.relay_last_error = (
+                            self.last_error or "doorbell session unavailable"
+                        )
+                        return {
+                            "ok": False,
+                            "ready": False,
+                            "owned": False,
+                            "error": self.relay_last_error,
+                        }
+                    owned = True
+                else:
+                    stream = existing
+                self.relay_stream = stream
+                self.relay_owned = owned
+                self.relay_started_at = time.time()
+                self.relay_prepares += 1
+                self.relay_last_error = None
+            deadline = time.monotonic() + wait_ready
+            while (
+                not stream.server.video_ready.is_set()
+                and not self.shutdown.is_set()
+                and time.monotonic() < deadline
+            ):
+                stream.server.video_ready.wait(
+                    min(0.1, max(0.0, deadline - time.monotonic()))
+                )
+            ready = stream.server.video_ready.is_set()
+            with self.cond:
+                alive = self.session is stream and not self.stopping
+            if not alive:
+                self.relay_last_error = "session closed while preparing relay"
+                return {
+                    "ok": False,
+                    "ready": False,
+                    "owned": owned,
+                    "error": self.relay_last_error,
+                }
+            return {
+                "ok": True,
+                "ready": ready,
+                "owned": owned,
+                "timeout": wait_ready,
+            }
+
+    def release_relay(self) -> dict:
+        """Release a relay-created session if no viewer needs it anymore."""
+        with self.relay_lock:
+            with self.cond:
+                self.relay_releases += 1
+                stream = self.relay_stream
+                owned = self.relay_owned
+                self.relay_stream = None
+                self.relay_owned = False
+                self.relay_started_at = 0.0
+                if stream is None or not owned:
+                    return {
+                        "ok": True,
+                        "closed": False,
+                        "reason": "no_owned_session",
+                    }
+                if self.session is not stream:
+                    return {
+                        "ok": True,
+                        "closed": False,
+                        "reason": "session_replaced",
+                    }
+                if self.clients > 0:
+                    return {
+                        "ok": True,
+                        "closed": False,
+                        "reason": "viewer_active",
+                    }
+            self._close_session("relay", drop_clients=False)
+            return {
+                "ok": True,
+                "closed": self.session is None,
+                "reason": "relay_complete",
+            }
+
+    # -- monitor -----------------------------------------------------------
     def _probe_frame_bytes(self) -> int | None:
         """Ask go2rtc for a JPEG frame and return its size (None on error)."""
         import urllib.request
@@ -776,14 +1137,32 @@ class Bridge:
 
     def monitor(self) -> None:
         while not self.shutdown.is_set():
-            time.sleep(2)
+            self.shutdown.wait(MONITOR_INTERVAL)
+            if self.shutdown.is_set():
+                return
             if self.blocked:
                 self._check_unblock()
                 continue
             with self.cond:
                 stream = self.session
                 clients = self.clients
+                relay_stream = self.relay_stream
+                relay_owned = self.relay_owned
+                relay_started_at = self.relay_started_at
             if stream is None:
+                continue
+            if (
+                RELAY_HOLD_TIMEOUT > 0
+                and relay_owned
+                and relay_stream is stream
+                and clients == 0
+                and time.time() - relay_started_at >= RELAY_HOLD_TIMEOUT
+            ):
+                log(
+                    f"relay session held for {RELAY_HOLD_TIMEOUT:.0f}s "
+                    "without release, closing"
+                )
+                self._close_session("relay_timeout", drop_clients=False)
                 continue
             error = getattr(stream, "_error", None)
             thread = getattr(stream, "_thread", None)
@@ -984,26 +1363,57 @@ class Bridge:
                 "ring": self.ring_watcher.status()
                 if self.ring_watcher is not None
                 else {"enabled": False},
+                "relay": {
+                    "prepares": self.relay_prepares,
+                    "releases": self.relay_releases,
+                    "active": self.relay_stream is not None,
+                    "owned": self.relay_owned,
+                    "stream_matches": (
+                        self.relay_stream is not None
+                        and self.relay_stream is stream
+                    ),
+                    "last_error": self.relay_last_error,
+                },
                 "rtsp": f"rtsp://{BIND}:{PORT}/live",
             }
 
 
-def status_server(bridge: Bridge) -> None:
+def make_status_server(bridge: Bridge) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            body = json.dumps(bridge.status(), indent=2).encode()
-            self.send_response(200)
+        def _send_json(self, status: int, payload: dict) -> None:
+            body = json.dumps(payload, indent=2).encode()
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._send_json(200, bridge.status())
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlsplit(self.path).path.rstrip("/") or "/"
+            if path == "/prepare-relay":
+                result = bridge.prepare_relay()
+            elif path == "/release-after-relay":
+                result = bridge.release_relay()
+            else:
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
+            self._send_json(200 if result.get("ok") else 503, result)
 
         def log_message(self, *args) -> None:  # silence
             pass
 
     httpd = ThreadingHTTPServer(("127.0.0.1", STATUS_PORT), Handler)
     httpd.daemon_threads = True
-    log(f"status on http://127.0.0.1:{STATUS_PORT}/status")
+    return httpd
+
+
+def status_server(bridge: Bridge) -> None:
+    httpd = make_status_server(bridge)
+    port = httpd.server_address[1]
+    log(f"status on http://127.0.0.1:{port}/status")
     httpd.serve_forever()
 
 
