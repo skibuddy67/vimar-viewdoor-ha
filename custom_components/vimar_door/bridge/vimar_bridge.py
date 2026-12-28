@@ -946,6 +946,12 @@ class Bridge:
                     owned = True
                 else:
                     stream = existing
+                    # Preserve ownership across a repeated prepare of the same
+                    # relay-created session (e.g. if the previous release was
+                    # lost); never claim a viewer-owned session.
+                    owned = bool(
+                        self.relay_owned and self.relay_stream is existing
+                    )
                 self.relay_stream = stream
                 self.relay_owned = owned
                 self.relay_started_at = time.time()
