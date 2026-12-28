@@ -106,6 +106,10 @@ The stream key is sensitive. Do not paste it into an issue.
 
 - Confirm the relay output number. Relay 1 and relay 2 may control different
   outputs depending on the installation.
+- Check the door-station channel under **Configure**. It is auto-detected from
+  `get.device.attachInfo`; if the device answered `<error>0</error>` but no
+  output moved on a K42955/IDS9457AW, try setting **Door station channel** to
+  **Channel 1** manually.
 - Check that the bridge is not holding a video session at the same time; the
   doorbell can reject some commands while busy.
 - Check the integration log in **Settings → System → Logs**.
@@ -148,7 +152,8 @@ Speaker audio is a real public output. Keep the volume conservative.
   model. An idle preview can be silent; this is normal.
 - Check `audio_frames` while someone is at the door.
 - Check `audio`/`audio_enabled` in `/status`.
-- Start talking can interrupt video briefly; that is expected.
+- Malformed E3 audio frames are dropped/repaired without stopping live video.
+  Start talking can interrupt video briefly; that is expected.
 
 ## Ring events do not arrive
 

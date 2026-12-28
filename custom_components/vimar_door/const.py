@@ -15,6 +15,8 @@ CONF_TWO_WAY = "two_way_audio"
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"
 CONF_BRIDGE_MODE = "bridge_mode"
+CONF_DOOR_CHANNEL = "door_channel"
+CONF_RELAY_VIDEO_SESSION = "relay_video_session"
 
 BRIDGE_MODE_EMBEDDED = "embedded"
 BRIDGE_MODE_EXTERNAL = "external"
@@ -49,3 +51,5 @@ DEFAULT_WEBHOOK_BASE = "http://127.0.0.1:8123"
 # The local CGI command uses <door>0</door> for the door station channel and
 # <locknumber>1|2</locknumber> for the two physical relays.
 DOOR_CHANNEL = 0
+AUTO_DOOR_CHANNEL = -1
+DEFAULT_DOOR_CHANNEL = 1

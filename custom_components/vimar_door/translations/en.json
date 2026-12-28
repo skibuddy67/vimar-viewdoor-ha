@@ -41,6 +41,8 @@
           "port": "CGI port",
           "auth_code": "Out-auth-code (64 hex) or label code",
           "name": "Name",
+          "door_channel": "Door station channel (Auto-detect recommended)",
+          "relay_video_session": "Prepare video session before relay (recommended for new setups)",
           "stream_url": "RTSP stream URL (external bridge)",
           "two_way_audio": "Enable two-way audio (experimental)",
           "stream_port": "Bridge RTSP port (moves up when busy)"

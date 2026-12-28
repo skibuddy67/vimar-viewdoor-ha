@@ -53,6 +53,25 @@ Press the relay button in Home Assistant to fire the corresponding physical
 output. The two relays are separate; do not assume that relay 2 is always the
 pedestrian gate on an installation you did not wire yourself.
 
+The integration reads the doorbell's `get.device.attachInfo` channel/lock tree
+read-only during setup (and automatically on first relay use for older config
+entries), and when that command is unsupported it falls back to the read-only
+firmware revision (`V401R001B002` → channel 0; V100.* / `V401R001B030` →
+channel 1). Newer K42955/IDS9457AW firmware uses channel 1 while older
+IDS9457W installations may use channel 0; if both probes are unavailable the
+existing channel is kept. You can override this under **Configure** → **Door
+station channel** if needed.
+
+For managed bridge entries with the relay-video-session option enabled (new
+setups default on), pressing a relay briefly prepares the single video session
+(which also releases an incoming monitor call/ringtone on models that require an
+active video session), sends the relay command, then releases that session
+immediately if no live viewer is using it. Existing RTSP viewers are never
+disconnected by a relay press, and legacy entries/external-bridge entries keep
+the original direct CGI relay command until the option is enabled. If the
+bridge cannot prepare the session, the relay command is still attempted so
+existing setups keep working.
+
 The relays are physical outputs. Use deliberate taps, not accidental
 automations.
 

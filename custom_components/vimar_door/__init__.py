@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import VimarClient, resolve_endpoint
+from .api import VimarClient, door_channel_settings, resolve_endpoint
 from .bridge_process import BridgeProcess
 from .const import (
     BRIDGE_MODE_EMBEDDED,
@@ -60,12 +60,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up one doorbell."""
     config = {**entry.data, **entry.options}
     scheme, port = resolve_endpoint(config)
+    door_channel, fallback_channel = door_channel_settings(config)
     client = VimarClient(
         async_get_clientsession(hass),
         config[CONF_HOST],
         config[CONF_AUTH_CODE],
         port,
         scheme,
+        door_channel=door_channel,
+        fallback_channel=fallback_channel,
     )
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = client
 

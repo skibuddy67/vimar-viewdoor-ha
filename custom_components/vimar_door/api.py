@@ -16,9 +16,12 @@ from xml.sax.saxutils import escape
 import aiohttp
 
 from .const import (
+    AUTO_DOOR_CHANNEL,
+    CONF_DOOR_CHANNEL,
     CONF_HOST,
     CONF_PORT,
     CONF_SCHEME,
+    DEFAULT_DOOR_CHANNEL,
     DEFAULT_HTTPS_PORT,
     DEFAULT_PORT,
     DEFAULT_SCHEME,
@@ -122,6 +125,153 @@ def build_json_envelope(
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 
+def _local_name(tag: str) -> str:
+    """Return a lowercase tag name without any XML namespace."""
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _child_text(node: ET.Element, name: str) -> str | None:
+    """Return the text of the first direct child with the given local name."""
+    wanted = name.lower()
+    for child in node:
+        if _local_name(child.tag) == wanted:
+            return (child.text or "").strip()
+    return None
+
+
+def _first_descendant_text(node: ET.Element, name: str) -> str | None:
+    """Return the text of the first descendant with the given local name."""
+    wanted = name.lower()
+    for child in node.iter():
+        if child is node:
+            continue
+        if _local_name(child.tag) == wanted:
+            return (child.text or "").strip()
+    return None
+
+
+def parse_attach_channels(
+    source: ET.Element | str | bytes,
+) -> list[dict[str, Any]]:
+    """Parse the channel/lock tree from a `get.device.attachInfo` reply.
+
+    Firmware differs in the exact tag spelling and nesting (for example
+    `<channellist>` vs `<channelList>` and `<lockinfo><num>` vs
+    `<lockinfo><lock><num>`), so only local tag names are matched.
+    """
+    if isinstance(source, (str, bytes)):
+        try:
+            root = ET.fromstring(source)
+        except ET.ParseError:
+            return []
+    else:
+        root = source
+
+    channels: list[dict[str, Any]] = []
+    for node in root.iter():
+        if _local_name(node.tag) != "channel":
+            continue
+        raw_num = _child_text(node, "num")
+        if raw_num is None:
+            continue
+        try:
+            channel_num = int(raw_num)
+        except ValueError:
+            continue
+        locks: list[int] = []
+        enabled_locks: list[int] = []
+        for lock_info in node.iter():
+            if _local_name(lock_info.tag) != "lockinfo":
+                continue
+            raw_lock = _child_text(lock_info, "num")
+            if raw_lock is None:
+                raw_lock = _first_descendant_text(lock_info, "num")
+            if raw_lock is None:
+                continue
+            try:
+                lock_num = int(raw_lock)
+            except ValueError:
+                continue
+            if lock_num not in locks:
+                locks.append(lock_num)
+            raw_enable = _child_text(lock_info, "enable")
+            if raw_enable is None:
+                raw_enable = _first_descendant_text(lock_info, "enable")
+            if raw_enable in (None, "", "1", "true", "True"):
+                if lock_num not in enabled_locks:
+                    enabled_locks.append(lock_num)
+        channels.append(
+            {
+                "channel": channel_num,
+                "locks": locks,
+                "enabled_locks": enabled_locks,
+            }
+        )
+    return channels
+
+
+def choose_door_channel(
+    channels: list[dict[str, Any]],
+) -> int | None:
+    """Choose the door-station channel from parsed attachInfo entries."""
+    if not channels:
+        return None
+    for entry in channels:
+        if entry.get("enabled_locks"):
+            return int(entry["channel"])
+    for entry in channels:
+        if entry.get("locks"):
+            return int(entry["channel"])
+    return int(channels[0]["channel"])
+
+
+def default_door_channel_for_model(model: object) -> int:
+    """Return the conservative channel fallback for a known model name."""
+    text = str(model or "").strip().upper()
+    # The older IDS9457W uses channel 0; newer K42955/IDS9457AW and related
+    # Qualvision firmware default to the protocol's channel 1.
+    if "IDS9457W" in text and "IDS9457AW" not in text:
+        return DOOR_CHANNEL
+    return DEFAULT_DOOR_CHANNEL
+
+
+def default_door_channel_for_version(version: object) -> int | None:
+    """Return the known channel for a firmware revision, if recognised."""
+    text = str(version or "").strip().upper()
+    if not text:
+        return None
+    # K42955 / IDS9457AW firmware families (V100.* and V401R001B030).
+    if text.startswith("V100.") or text.startswith("V100R"):
+        return DEFAULT_DOOR_CHANNEL
+    if text.startswith("V401R001B030"):
+        return DEFAULT_DOOR_CHANNEL
+    # Older IDS9457W firmware.
+    if text.startswith("V401R001B002"):
+        return DOOR_CHANNEL
+    return None
+
+
+def door_channel_settings(
+    config: Mapping[str, Any],
+) -> tuple[int | None, int]:
+    """Return (door_channel, fallback) for a stored config entry.
+
+    Config entries created before the channel option existed have no key and
+    keep the exact legacy channel 0 without an extra probe. An explicit
+    auto-detect value probes read-only and falls back to channel 0.
+    """
+    raw = config.get(CONF_DOOR_CHANNEL)
+    if raw is None:
+        return DOOR_CHANNEL, DOOR_CHANNEL
+    try:
+        channel = int(raw)
+    except (TypeError, ValueError):
+        channel = DOOR_CHANNEL
+    if channel == AUTO_DOOR_CHANNEL or channel < 0:
+        return None, DOOR_CHANNEL
+    return channel, DOOR_CHANNEL
+
+
 def parse_error(root: ET.Element) -> str:
     """Return the `<error>` code, or `""` for success/no error element."""
     element = root.find(".//error")
@@ -141,6 +291,8 @@ class VimarClient:
         port: int = DEFAULT_PORT,
         scheme: str = DEFAULT_SCHEME,
         timeout: float = REQUEST_TIMEOUT,
+        door_channel: int | None = None,
+        fallback_channel: int = DOOR_CHANNEL,
     ) -> None:
         """Initialize the client."""
         self._session = session
@@ -151,6 +303,19 @@ class VimarClient:
         self._password = encode_device_password(auth_code)
         self._timeout = float(timeout)
         self._relay_history: deque[dict[str, Any]] = deque(maxlen=10)
+        self._door_channel: int | None = None
+        if door_channel is not None:
+            try:
+                parsed_channel = int(door_channel)
+            except (TypeError, ValueError):
+                parsed_channel = -1
+            if parsed_channel >= 0:
+                self._door_channel = parsed_channel
+        try:
+            fallback = int(fallback_channel)
+        except (TypeError, ValueError):
+            fallback = DOOR_CHANNEL
+        self._fallback_channel = fallback if fallback >= 0 else DOOR_CHANNEL
 
     @property
     def url(self) -> str:
@@ -161,6 +326,36 @@ class VimarClient:
     def relay_history(self) -> list[dict[str, Any]]:
         """Return the most recent relay attempts (oldest first)."""
         return list(self._relay_history)
+
+    @property
+    def door_channel(self) -> int | None:
+        """Return the resolved/configured door-station channel, if known."""
+        return self._door_channel
+
+    async def async_attach_channels(self) -> list[dict[str, Any]]:
+        """Read the device channel/lock tree without changing device state."""
+        root = await self._post("get.device.attachInfo")
+        return parse_attach_channels(root)
+
+    async def async_resolve_door_channel(self) -> int:
+        """Resolve the door-station channel, auto-detecting it if needed."""
+        if self._door_channel is not None:
+            return self._door_channel
+        selected: int | None = None
+        try:
+            selected = choose_door_channel(await self.async_attach_channels())
+        except Exception:  # noqa: BLE001 - probing must never block a relay
+            selected = None
+        if selected is None:
+            try:
+                version = await self.async_product_version()
+                selected = default_door_channel_for_version(version)
+            except Exception:  # noqa: BLE001
+                selected = None
+        if selected is None:
+            selected = self._fallback_channel
+        self._door_channel = selected
+        return selected
 
     async def _send(self, payload: bytes, content_type: str) -> tuple[int, str]:
         """POST one raw payload and return (HTTP status, response text)."""
@@ -209,26 +404,31 @@ class VimarClient:
         root, _ = await self._post_raw(command, content)
         return root
 
-    async def async_validate(self) -> str:
-        """Validate host and auth code, returning the firmware version."""
+    async def async_product_version(self) -> str:
+        """Read the firmware version from the read-only product info reply."""
         root = await self._post("get.product.info")
         version = root.findtext(".//version")
         return (version or "").strip()
 
+    async def async_validate(self) -> str:
+        """Validate host and auth code, returning the firmware version."""
+        return await self.async_product_version()
+
     async def async_open_door(self, locknumber: int) -> None:
         """Fire one physical relay (1 or 2)."""
         lock = int(locknumber)
+        channel = await self.async_resolve_door_channel()
         content = (
-            f"<door>{DOOR_CHANNEL}</door>"
+            f"<door>{channel}</door>"
             f"<locknumber>{lock}</locknumber>"
             f"<password>{escape(self._password)}</password>"
         )
         record: dict[str, Any] = {
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "locknumber": lock,
-            "door_channel": DOOR_CHANNEL,
+            "door_channel": channel,
             "request_content": (
-                f"<door>{DOOR_CHANNEL}</door><locknumber>{lock}</locknumber>"
+                f"<door>{channel}</door><locknumber>{lock}</locknumber>"
                 "<password>[redacted]</password>"
             ),
         }
