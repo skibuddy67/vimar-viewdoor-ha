@@ -15,7 +15,12 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .api import VimarClient, VimarError, configuration_url
-from .const import CONF_NAME, DOMAIN, PORT_OFFSET_STATUS
+from .const import (
+    CONF_NAME,
+    CONF_RELAY_VIDEO_SESSION,
+    DOMAIN,
+    PORT_OFFSET_STATUS,
+)
 
 _LOGGER = logging.getLogger(__name__)
 BRIDGE_PREPARE_TIMEOUT = 15.0
@@ -34,6 +39,21 @@ class RelayGuard:
         self.busy = False
 
 
+def relay_control_base(hass: HomeAssistant, entry_id: str, config: dict) -> str | None:
+    """Return the managed bridge control URL only when the feature is on.
+
+    Existing/legacy entries never stored the relay session option, so they
+    keep the original direct relay behaviour until it is explicitly enabled.
+    """
+    if not bool(config.get(CONF_RELAY_VIDEO_SESSION, False)):
+        return None
+    store = hass.data.get(DOMAIN, {})
+    runtime_port = store.get(f"stream_port:{entry_id}")
+    if isinstance(runtime_port, int) and f"bridge:{entry_id}" in store:
+        return f"http://127.0.0.1:{runtime_port + PORT_OFFSET_STATUS}"
+    return None
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -46,15 +66,7 @@ async def async_setup_entry(
     guard = hass.data[DOMAIN].setdefault(
         f"relay_guard:{entry.entry_id}", RelayGuard()
     )
-    runtime_port = hass.data[DOMAIN].get(f"stream_port:{entry.entry_id}")
-    control_base = None
-    if (
-        isinstance(runtime_port, int)
-        and f"bridge:{entry.entry_id}" in hass.data[DOMAIN]
-    ):
-        control_base = (
-            f"http://127.0.0.1:{runtime_port + PORT_OFFSET_STATUS}"
-        )
+    control_base = relay_control_base(hass, entry.entry_id, config)
     async_add_entities(
         [
             VimarDoorButton(

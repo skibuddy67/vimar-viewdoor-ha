@@ -16,6 +16,8 @@ from xml.sax.saxutils import escape
 import aiohttp
 
 from .const import (
+    AUTO_DOOR_CHANNEL,
+    CONF_DOOR_CHANNEL,
     CONF_HOST,
     CONF_PORT,
     CONF_SCHEME,
@@ -247,6 +249,27 @@ def default_door_channel_for_version(version: object) -> int | None:
     if text.startswith("V401R001B002"):
         return DOOR_CHANNEL
     return None
+
+
+def door_channel_settings(
+    config: Mapping[str, Any],
+) -> tuple[int | None, int]:
+    """Return (door_channel, fallback) for a stored config entry.
+
+    Config entries created before the channel option existed have no key and
+    keep the exact legacy channel 0 without an extra probe. An explicit
+    auto-detect value probes read-only and falls back to channel 0.
+    """
+    raw = config.get(CONF_DOOR_CHANNEL)
+    if raw is None:
+        return DOOR_CHANNEL, DOOR_CHANNEL
+    try:
+        channel = int(raw)
+    except (TypeError, ValueError):
+        channel = DOOR_CHANNEL
+    if channel == AUTO_DOOR_CHANNEL or channel < 0:
+        return None, DOOR_CHANNEL
+    return channel, DOOR_CHANNEL
 
 
 def parse_error(root: ET.Element) -> str:

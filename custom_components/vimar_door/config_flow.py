@@ -39,6 +39,7 @@ from .const import (
     CONF_NAME,
     CONF_PASSWORD,
     CONF_PORT,
+    CONF_RELAY_VIDEO_SESSION,
     CONF_SCHEME,
     CONF_STREAM_PORT,
     CONF_STREAM_URL,
@@ -48,6 +49,7 @@ from .const import (
     DEFAULT_PORT,
     DEFAULT_RTSP_PORT,
     DEFAULT_STREAM_URL,
+    DOOR_CHANNEL,
     DOMAIN,
     SCHEME_HTTP,
     SCHEME_HTTPS,
@@ -202,9 +204,13 @@ def _embedded_options_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Required(
                 CONF_DOOR_CHANNEL,
                 default=_door_channel_default(
-                    defaults.get(CONF_DOOR_CHANNEL, AUTO_DOOR_CHANNEL)
+                    defaults.get(CONF_DOOR_CHANNEL, DOOR_CHANNEL)
                 ),
             ): _door_channel_selector(),
+            vol.Required(
+                CONF_RELAY_VIDEO_SESSION,
+                default=defaults.get(CONF_RELAY_VIDEO_SESSION, False),
+            ): BooleanSelector(),
             vol.Required(
                 CONF_STREAM_PORT,
                 default=defaults.get(CONF_STREAM_PORT, DEFAULT_RTSP_PORT),
@@ -252,9 +258,13 @@ def _manual_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
             vol.Required(
                 CONF_DOOR_CHANNEL,
                 default=_door_channel_default(
-                    values.get(CONF_DOOR_CHANNEL, AUTO_DOOR_CHANNEL)
+                    values.get(CONF_DOOR_CHANNEL, DOOR_CHANNEL)
                 ),
             ): _door_channel_selector(),
+            vol.Required(
+                CONF_RELAY_VIDEO_SESSION,
+                default=values.get(CONF_RELAY_VIDEO_SESSION, False),
+            ): BooleanSelector(),
             vol.Required(
                 CONF_STREAM_URL,
                 default=values.get(CONF_STREAM_URL, DEFAULT_STREAM_URL),
@@ -478,6 +488,7 @@ class VimarDoorConfigFlow(ConfigFlow, domain=DOMAIN):
                             CONF_AUTH_CODE: result.auth_code,
                             CONF_NAME: resolved_name,
                             CONF_DOOR_CHANNEL: detected_channel,
+                            CONF_RELAY_VIDEO_SESSION: True,
                             CONF_STREAM_URL: DEFAULT_STREAM_URL,
                             CONF_TWO_WAY: two_way,
                             CONF_BRIDGE_MODE: BRIDGE_MODE_EMBEDDED,
@@ -539,8 +550,9 @@ class VimarDoorOptionsFlow(OptionsFlow):
                 door_channel = _coerce_door_channel(
                     user_input.get(
                         CONF_DOOR_CHANNEL,
-                        current.get(CONF_DOOR_CHANNEL, AUTO_DOOR_CHANNEL),
-                    )
+                        current.get(CONF_DOOR_CHANNEL, DOOR_CHANNEL),
+                    ),
+                    default=DOOR_CHANNEL,
                 )
                 if door_channel == AUTO_DOOR_CHANNEL:
                     detected_channel = await _async_detect_door_channel(
@@ -558,6 +570,12 @@ class VimarDoorOptionsFlow(OptionsFlow):
                     CONF_SCHEME: scheme,
                     CONF_NAME: user_input[CONF_NAME].strip() or host,
                     CONF_DOOR_CHANNEL: door_channel,
+                    CONF_RELAY_VIDEO_SESSION: bool(
+                        user_input.get(
+                            CONF_RELAY_VIDEO_SESSION,
+                            current.get(CONF_RELAY_VIDEO_SESSION, False),
+                        )
+                    ),
                     CONF_STREAM_URL: stream_url,
                 }
                 if stream_port is not None:
@@ -568,13 +586,23 @@ class VimarDoorOptionsFlow(OptionsFlow):
         defaults[CONF_SCHEME] = normalize_scheme(
             defaults.get(CONF_SCHEME)
         )
-        defaults[CONF_DOOR_CHANNEL] = _coerce_door_channel(
-            defaults.get(CONF_DOOR_CHANNEL, AUTO_DOOR_CHANNEL),
-            default=(
-                current.get(CONF_DOOR_CHANNEL, AUTO_DOOR_CHANNEL)
+        if CONF_DOOR_CHANNEL not in defaults:
+            defaults[CONF_DOOR_CHANNEL] = (
+                current[CONF_DOOR_CHANNEL]
                 if CONF_DOOR_CHANNEL in current
-                else AUTO_DOOR_CHANNEL
-            ),
+                else DOOR_CHANNEL
+            )
+        else:
+            defaults[CONF_DOOR_CHANNEL] = _coerce_door_channel(
+                defaults[CONF_DOOR_CHANNEL],
+                default=(
+                    current[CONF_DOOR_CHANNEL]
+                    if CONF_DOOR_CHANNEL in current
+                    else DOOR_CHANNEL
+                ),
+            )
+        defaults[CONF_RELAY_VIDEO_SESSION] = bool(
+            defaults.get(CONF_RELAY_VIDEO_SESSION, False)
         )
         return self.async_show_form(
             step_id="init",

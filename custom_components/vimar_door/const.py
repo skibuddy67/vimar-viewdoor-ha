@@ -16,6 +16,7 @@ CONF_EMAIL = "email"
 CONF_PASSWORD = "password"
 CONF_BRIDGE_MODE = "bridge_mode"
 CONF_DOOR_CHANNEL = "door_channel"
+CONF_RELAY_VIDEO_SESSION = "relay_video_session"
 
 BRIDGE_MODE_EMBEDDED = "embedded"
 BRIDGE_MODE_EXTERNAL = "external"

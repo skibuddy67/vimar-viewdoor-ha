@@ -62,13 +62,15 @@ IDS9457W installations may use channel 0; if both probes are unavailable the
 existing channel is kept. You can override this under **Configure** → **Door
 station channel** if needed.
 
-For managed bridge entries, pressing a relay briefly prepares the single video
-session (which also releases an incoming monitor call/ringtone on models that
-require an active video session), sends the relay command, then releases that
-session immediately if no live viewer is using it. Existing RTSP viewers are
-never disconnected by a relay press, and legacy external-bridge entries keep
-working with the direct CGI relay command. If the bridge cannot prepare the
-session, the relay command is still attempted so existing setups keep working.
+For managed bridge entries with the relay-video-session option enabled (new
+setups default on), pressing a relay briefly prepares the single video session
+(which also releases an incoming monitor call/ringtone on models that require an
+active video session), sends the relay command, then releases that session
+immediately if no live viewer is using it. Existing RTSP viewers are never
+disconnected by a relay press, and legacy entries/external-bridge entries keep
+the original direct CGI relay command until the option is enabled. If the
+bridge cannot prepare the session, the relay command is still attempted so
+existing setups keep working.
 
 The relays are physical outputs. Use deliberate taps, not accidental
 automations.

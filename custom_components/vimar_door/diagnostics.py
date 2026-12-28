@@ -37,6 +37,7 @@ from .const import (
     CONF_HOST,
     CONF_NAME,
     CONF_PORT,
+    CONF_RELAY_VIDEO_SESSION,
     CONF_SCHEME,
     CONF_STREAM_PORT,
     CONF_STREAM_URL,
@@ -134,6 +135,9 @@ def _config_snapshot(entry: ConfigEntry) -> dict[str, Any]:
         "stream_url": _safe_url(config.get(CONF_STREAM_URL)),
         "bridge_mode": config.get(CONF_BRIDGE_MODE),
         "door_channel": config.get(CONF_DOOR_CHANNEL, "auto-legacy"),
+        "relay_video_session": bool(
+            config.get(CONF_RELAY_VIDEO_SESSION, False)
+        ),
         "two_way_audio": bool(config.get(CONF_TWO_WAY, False)),
         "auth_code": _auth_code_metadata(config.get(CONF_AUTH_CODE)),
         "configuration_url": configuration_url(config)

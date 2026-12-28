@@ -42,6 +42,7 @@
           "auth_code": "Out-auth-code (64 hex) o codice etichetta",
           "name": "Nome",
           "door_channel": "Canale postazione esterna (rilevamento automatico consigliato)",
+          "relay_video_session": "Prepara la sessione video prima del relè (consigliato per nuove installazioni)",
           "stream_url": "URL RTSP (bridge esterno)",
           "two_way_audio": "Abilita two-way audio (sperimentale)",
           "stream_port": "Porta RTSP del bridge (sale se occupata)"
