@@ -15,6 +15,7 @@ from custom_components.vimar_door.const import (
     CONF_DOOR_CHANNEL,
     CONF_HOST,
     CONF_PORT,
+    CONF_RELAY_VIDEO_SESSION,
     CONF_SCHEME,
     DEFAULT_HTTPS_PORT,
     DEFAULT_PORT,
@@ -145,7 +146,7 @@ def test_options_schemas_keep_port_and_preserve_scheme() -> None:
 
 
 def test_options_include_door_channel_and_preserve_explicit_value() -> None:
-    """Legacy entries default to auto; explicit/auto channel values survive."""
+    """Legacy entries default to channel 0/direct relay; new options persist."""
     legacy = {
         CONF_HOST: "10.0.0.5",
         CONF_PORT: 80,
@@ -153,14 +154,24 @@ def test_options_include_door_channel_and_preserve_explicit_value() -> None:
         "name": "Gate",
         "stream_port": 8556,
     }
-    assert _embedded_options_schema(legacy)({})[CONF_DOOR_CHANNEL] == str(
-        AUTO_DOOR_CHANNEL
-    )
-    assert _manual_schema(legacy)({})[CONF_DOOR_CHANNEL] == str(
-        AUTO_DOOR_CHANNEL
-    )
-    explicit = {**legacy, CONF_DOOR_CHANNEL: 1}
+    assert _embedded_options_schema(legacy)({})[CONF_DOOR_CHANNEL] == "0"
+    assert _manual_schema(legacy)({})[CONF_DOOR_CHANNEL] == "0"
+    assert _embedded_options_schema(legacy)({})[CONF_RELAY_VIDEO_SESSION] is False
+    assert _manual_schema(legacy)({})[CONF_RELAY_VIDEO_SESSION] is False
+    explicit = {
+        **legacy,
+        CONF_DOOR_CHANNEL: 1,
+        CONF_RELAY_VIDEO_SESSION: True,
+    }
     assert _embedded_options_schema(explicit)({})[CONF_DOOR_CHANNEL] == "1"
+    assert (
+        _embedded_options_schema(explicit)({})[CONF_RELAY_VIDEO_SESSION]
+        is True
+    )
+    auto = {**legacy, CONF_DOOR_CHANNEL: AUTO_DOOR_CHANNEL}
+    assert _embedded_options_schema(auto)({})[CONF_DOOR_CHANNEL] == str(
+        AUTO_DOOR_CHANNEL
+    )
     assert _coerce_door_channel(1) == 1
     assert _coerce_door_channel(-1) == AUTO_DOOR_CHANNEL
     assert _coerce_door_channel("bad") == 1

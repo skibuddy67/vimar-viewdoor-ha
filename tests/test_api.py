@@ -16,6 +16,7 @@ from custom_components.vimar_door.api import (
     configuration_url,
     default_door_channel_for_model,
     default_door_channel_for_version,
+    door_channel_settings,
     encode_device_password,
     normalize_scheme,
     parse_attach_channels,
@@ -318,6 +319,15 @@ def test_legacy_config_entry_shape_still_uses_channel_zero() -> None:
         "bridge_mode": "embedded",
     }
     assert resolve_endpoint(legacy_config) == (SCHEME_HTTP, 80)
+    assert door_channel_settings(legacy_config) == (0, 0)
+    assert door_channel_settings({**legacy_config, "door_channel": -1}) == (
+        None,
+        0,
+    )
+    assert door_channel_settings({**legacy_config, "door_channel": 1}) == (
+        1,
+        0,
+    )
 
     class _LegacyDeviceSession(_RecordingSession):
         def __init__(self) -> None:
@@ -326,33 +336,25 @@ def test_legacy_config_entry_shape_still_uses_channel_zero() -> None:
 
         def post(self, url: str, **kwargs: object) -> _FakeResponse:
             self.calls.append((url, kwargs))
-            body = kwargs["data"].decode()
-            if "get.device.attachInfo" in body:
-                return _FakeResponse(
-                    "<envelope><body><error>-1</error></body></envelope>"
-                )
-            if "get.product.info" in body:
-                return _FakeResponse(
-                    "<envelope><body><error>0</error><content>"
-                    "<version>V401R001B002</version>"
-                    "</content></body></envelope>"
-                )
             return _FakeResponse(
                 "<envelope><body><error>0</error></body></envelope>"
             )
 
     session = _LegacyDeviceSession()
+    channel, fallback = door_channel_settings(legacy_config)
     client = VimarClient(
         session,
         legacy_config["host"],
         legacy_config["auth_code"],
         legacy_config["port"],
         resolve_endpoint(legacy_config)[0],
-        door_channel=None,
-        fallback_channel=0,
+        door_channel=channel,
+        fallback_channel=fallback,
     )
     asyncio.run(client.async_open_door(1))
-    door = ET.fromstring(session.calls[-1][1]["data"])
+    # Exact legacy path: one CGI request only, no read-only probe calls.
+    assert len(session.calls) == 1
+    door = ET.fromstring(session.calls[0][1]["data"])
     assert door.findtext(".//door") == "0"
     assert client.relay_history[-1]["door_channel"] == 0
 

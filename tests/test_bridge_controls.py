@@ -452,6 +452,43 @@ def test_button_prepares_opens_and_releases_even_on_relay_error() -> None:
     assert button._guard.busy is False
 
 
+def test_relay_control_base_stays_off_for_legacy_entries() -> None:
+    from custom_components.vimar_door.button import relay_control_base
+    from custom_components.vimar_door.const import (
+        CONF_RELAY_VIDEO_SESSION,
+        DOMAIN,
+    )
+
+    hass = SimpleNamespace(
+        data={
+            DOMAIN: {
+                "stream_port:entry1": 8556,
+                "bridge:entry1": object(),
+            }
+        }
+    )
+    # Legacy entry: option key absent -> no bridge controls, old direct path.
+    assert relay_control_base(hass, "entry1", {}) is None
+    assert (
+        relay_control_base(
+            hass, "entry1", {CONF_RELAY_VIDEO_SESSION: False}
+        )
+        is None
+    )
+    assert (
+        relay_control_base(hass, "entry1", {CONF_RELAY_VIDEO_SESSION: True})
+        == "http://127.0.0.1:8558"
+    )
+    # External bridge: no runtime bridge keys -> still no controls.
+    external = SimpleNamespace(data={DOMAIN: {}})
+    assert (
+        relay_control_base(
+            external, "entry1", {CONF_RELAY_VIDEO_SESSION: True}
+        )
+        is None
+    )
+
+
 def test_button_external_mode_skips_bridge_controls() -> None:
     from custom_components.vimar_door.button import (
         RelayGuard,
