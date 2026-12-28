@@ -18,13 +18,21 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from .api import VimarClient, VimarError, normalize_scheme
+from .api import (
+    VimarClient,
+    VimarError,
+    choose_door_channel,
+    default_door_channel_for_model,
+    normalize_scheme,
+)
 from .bootstrap import BootstrapError, BootstrapResult, bootstrap, new_client_id
 from .const import (
+    AUTO_DOOR_CHANNEL,
     BRIDGE_MODE_EMBEDDED,
     BRIDGE_MODE_EXTERNAL,
     CONF_AUTH_CODE,
     CONF_BRIDGE_MODE,
+    CONF_DOOR_CHANNEL,
     CONF_EMAIL,
     CONF_HOST,
     CONF_NAME,
@@ -34,6 +42,7 @@ from .const import (
     CONF_STREAM_PORT,
     CONF_STREAM_URL,
     CONF_TWO_WAY,
+    DEFAULT_DOOR_CHANNEL,
     DEFAULT_HTTPS_PORT,
     DEFAULT_PORT,
     DEFAULT_RTSP_PORT,
@@ -110,6 +119,53 @@ def _scheme_selector() -> vol.In:
     return vol.In({SCHEME_HTTPS: "HTTPS", SCHEME_HTTP: "HTTP"})
 
 
+def _door_channel_selector() -> vol.In:
+    """Return the door-station channel selector (auto or explicit 0/1)."""
+    return vol.In(
+        {
+            str(AUTO_DOOR_CHANNEL): "Auto-detect",
+            "0": "Channel 0",
+            "1": "Channel 1",
+        }
+    )
+
+
+def _door_channel_default(value: object) -> str:
+    """Return the form string for a stored door-channel value."""
+    return str(_coerce_door_channel(value, default=AUTO_DOOR_CHANNEL))
+
+
+async def _async_detect_door_channel(
+    hass,
+    host: str,
+    port: int,
+    auth_code: str,
+    scheme: str,
+) -> int | None:
+    """Read-only attachInfo probe for the door-station channel."""
+    client = VimarClient(
+        async_get_clientsession(hass),
+        host,
+        auth_code,
+        int(port),
+        scheme,
+    )
+    try:
+        return choose_door_channel(await client.async_attach_channels())
+    except Exception:  # noqa: BLE001 - detection falls back to model default
+        return None
+
+
+def _coerce_door_channel(value: object, default: int = DEFAULT_DOOR_CHANNEL) -> int:
+    try:
+        channel = int(value)
+    except (TypeError, ValueError):
+        return default
+    if channel in (AUTO_DOOR_CHANNEL, 0, 1):
+        return channel
+    return default
+
+
 def _embedded_options_schema(defaults: dict[str, Any]) -> vol.Schema:
     """Build the managed-bridge options form.
 
@@ -135,6 +191,12 @@ def _embedded_options_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Required(
                 CONF_NAME, default=defaults.get(CONF_NAME, "")
             ): TextSelector(),
+            vol.Required(
+                CONF_DOOR_CHANNEL,
+                default=_door_channel_default(
+                    defaults.get(CONF_DOOR_CHANNEL, AUTO_DOOR_CHANNEL)
+                ),
+            ): _door_channel_selector(),
             vol.Required(
                 CONF_STREAM_PORT,
                 default=defaults.get(CONF_STREAM_PORT, DEFAULT_RTSP_PORT),
@@ -179,6 +241,12 @@ def _manual_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
             vol.Required(
                 CONF_NAME, default=values.get(CONF_NAME, "")
             ): TextSelector(),
+            vol.Required(
+                CONF_DOOR_CHANNEL,
+                default=_door_channel_default(
+                    values.get(CONF_DOOR_CHANNEL, AUTO_DOOR_CHANNEL)
+                ),
+            ): _door_channel_selector(),
             vol.Required(
                 CONF_STREAM_URL,
                 default=values.get(CONF_STREAM_URL, DEFAULT_STREAM_URL),
@@ -381,6 +449,17 @@ class VimarDoorConfigFlow(ConfigFlow, domain=DOMAIN):
                         DEFAULT_STREAM_URL,
                     )
                     if not errors:
+                        detected_channel = await _async_detect_door_channel(
+                            self.hass,
+                            host,
+                            port,
+                            result.auth_code,
+                            scheme,
+                        )
+                        if detected_channel is None:
+                            detected_channel = default_door_channel_for_model(
+                                result.model
+                            )
                         await self.async_set_unique_id(f"{host}:{port}")
                         self._abort_if_unique_id_configured()
                         data = {
@@ -390,6 +469,7 @@ class VimarDoorConfigFlow(ConfigFlow, domain=DOMAIN):
                             CONF_STREAM_PORT: DEFAULT_RTSP_PORT,
                             CONF_AUTH_CODE: result.auth_code,
                             CONF_NAME: resolved_name,
+                            CONF_DOOR_CHANNEL: detected_channel,
                             CONF_STREAM_URL: DEFAULT_STREAM_URL,
                             CONF_TWO_WAY: two_way,
                             CONF_BRIDGE_MODE: BRIDGE_MODE_EMBEDDED,
@@ -448,11 +528,28 @@ class VimarDoorOptionsFlow(OptionsFlow):
                 scheme,
             )
             if not errors:
+                door_channel = _coerce_door_channel(
+                    user_input.get(
+                        CONF_DOOR_CHANNEL,
+                        current.get(CONF_DOOR_CHANNEL, AUTO_DOOR_CHANNEL),
+                    )
+                )
+                if door_channel == AUTO_DOOR_CHANNEL:
+                    detected_channel = await _async_detect_door_channel(
+                        self.hass,
+                        host,
+                        int(user_input[CONF_PORT]),
+                        user_input[CONF_AUTH_CODE],
+                        scheme,
+                    )
+                    if detected_channel is not None:
+                        door_channel = detected_channel
                 data = {
                     **user_input,
                     CONF_HOST: host,
                     CONF_SCHEME: scheme,
                     CONF_NAME: user_input[CONF_NAME].strip() or host,
+                    CONF_DOOR_CHANNEL: door_channel,
                     CONF_STREAM_URL: stream_url,
                 }
                 if stream_port is not None:
@@ -462,6 +559,14 @@ class VimarDoorOptionsFlow(OptionsFlow):
         defaults = {**current, **(user_input or {})}
         defaults[CONF_SCHEME] = normalize_scheme(
             defaults.get(CONF_SCHEME)
+        )
+        defaults[CONF_DOOR_CHANNEL] = _coerce_door_channel(
+            defaults.get(CONF_DOOR_CHANNEL, AUTO_DOOR_CHANNEL),
+            default=(
+                current.get(CONF_DOOR_CHANNEL, AUTO_DOOR_CHANNEL)
+                if CONF_DOOR_CHANNEL in current
+                else AUTO_DOOR_CHANNEL
+            ),
         )
         return self.async_show_form(
             step_id="init",

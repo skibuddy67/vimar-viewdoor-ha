@@ -15,13 +15,16 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .api import VimarClient, resolve_endpoint
 from .bridge_process import BridgeProcess
 from .const import (
+    AUTO_DOOR_CHANNEL,
     BRIDGE_MODE_EMBEDDED,
     CONF_AUTH_CODE,
     CONF_BRIDGE_MODE,
+    CONF_DOOR_CHANNEL,
     CONF_HOST,
     CONF_STREAM_PORT,
     DEFAULT_RTSP_PORT,
     DEFAULT_WEBHOOK_BASE,
+    DOOR_CHANNEL,
     DOMAIN,
     STREAM_PORT_ATTEMPTS,
     STREAM_PORT_MAX,
@@ -60,12 +63,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up one doorbell."""
     config = {**entry.data, **entry.options}
     scheme, port = resolve_endpoint(config)
+    raw_channel = config.get(CONF_DOOR_CHANNEL)
+    if raw_channel is None or raw_channel == AUTO_DOOR_CHANNEL:
+        # Legacy entries predate the channel option: auto-detect read-only,
+        # but keep channel 0 as the safe fallback so existing setups never
+        # regress when attachInfo is unavailable.
+        door_channel = None
+        fallback_channel = DOOR_CHANNEL
+    else:
+        door_channel = raw_channel
+        fallback_channel = DOOR_CHANNEL
     client = VimarClient(
         async_get_clientsession(hass),
         config[CONF_HOST],
         config[CONF_AUTH_CODE],
         port,
         scheme,
+        door_channel=door_channel,
+        fallback_channel=fallback_channel,
     )
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = client
 

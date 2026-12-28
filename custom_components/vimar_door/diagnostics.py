@@ -33,6 +33,7 @@ from .const import (
     BRIDGE_MODE_EMBEDDED,
     CONF_AUTH_CODE,
     CONF_BRIDGE_MODE,
+    CONF_DOOR_CHANNEL,
     CONF_HOST,
     CONF_NAME,
     CONF_PORT,
@@ -132,6 +133,7 @@ def _config_snapshot(entry: ConfigEntry) -> dict[str, Any]:
         "stream_port": config.get(CONF_STREAM_PORT),
         "stream_url": _safe_url(config.get(CONF_STREAM_URL)),
         "bridge_mode": config.get(CONF_BRIDGE_MODE),
+        "door_channel": config.get(CONF_DOOR_CHANNEL, "auto-legacy"),
         "two_way_audio": bool(config.get(CONF_TWO_WAY, False)),
         "auth_code": _auth_code_metadata(config.get(CONF_AUTH_CODE)),
         "configuration_url": configuration_url(config)

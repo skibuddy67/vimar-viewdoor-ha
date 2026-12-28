@@ -12,9 +12,12 @@ from custom_components.vimar_door.api import (
     VimarClient,
     VimarError,
     build_envelope,
+    choose_door_channel,
     configuration_url,
+    default_door_channel_for_model,
     encode_device_password,
     normalize_scheme,
+    parse_attach_channels,
     parse_error,
     resolve_endpoint,
 )
@@ -191,6 +194,121 @@ def test_open_door_records_success_and_error_history() -> None:
     assert failed["ok"] is False
     assert failed["device_error"] == "-10028"
     assert failed["raw_response"] == bad_raw
+
+
+def test_configured_door_channel_is_used_in_xml_and_history() -> None:
+    """The door channel option selects <door> and is recorded for diagnostics."""
+    session = _RecordingSession(
+        _FakeResponse(
+            "<envelope><body><error>0</error><content/></body></envelope>"
+        )
+    )
+    client = VimarClient(
+        session, "10.0.0.5", "ABCD1234", door_channel=1
+    )
+    asyncio.run(client.async_open_door(1))
+    assert len(session.calls) == 1
+    payload = ET.fromstring(session.calls[0][1]["data"])
+    assert payload.findtext(".//door") == "1"
+    assert payload.findtext(".//locknumber") == "1"
+    history = client.relay_history
+    assert history[0]["door_channel"] == 1
+    assert "<door>1</door>" in history[0]["request_content"]
+
+
+def test_auto_door_channel_uses_attach_info() -> None:
+    """Legacy/auto entries discover the channel with read-only attachInfo."""
+    attach = (
+        "<envelope><body><error>0</error><content><channelinfo>"
+        "<channelList><channel><num>1</num>"
+        "<lockinfo><lock><num>1</num></lock><enable>1</enable></lockinfo>"
+        "</channel></channelList>"
+        "</channelinfo></content></body></envelope>"
+    )
+    opened = "<envelope><body><error>0</error><content/></body></envelope>"
+
+    class _TwoCallSession(_RecordingSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.responses = [_FakeResponse(attach), _FakeResponse(opened)]
+
+        def post(self, url: str, **kwargs: object) -> _FakeResponse:
+            self.calls.append((url, kwargs))
+            return self.responses.pop(0)
+
+    session = _TwoCallSession()
+    client = VimarClient(
+        session,
+        "10.0.0.5",
+        "ABCD1234",
+        fallback_channel=0,
+    )
+    asyncio.run(client.async_open_door(2))
+    assert len(session.calls) == 2
+    first = ET.fromstring(session.calls[0][1]["data"])
+    assert first.findtext(".//command") == "get.device.attachInfo"
+    second = ET.fromstring(session.calls[1][1]["data"])
+    assert second.findtext(".//door") == "1"
+    assert client.relay_history[-1]["door_channel"] == 1
+    # Resolved once and cached; a second open does not probe again.
+    session.responses = [_FakeResponse(opened)]
+    session.calls.clear()
+    asyncio.run(client.async_open_door(2))
+    assert len(session.calls) == 1
+    assert session.calls[0][1]["data"] and b"get.device.attachInfo" not in session.calls[0][1]["data"]
+
+
+def test_auto_door_channel_falls_back_when_probe_fails() -> None:
+    """A failed read-only probe must not prevent the relay command."""
+    class _FailAttachSession(_RecordingSession):
+        def post(self, url: str, **kwargs: object) -> _FakeResponse:
+            self.calls.append((url, kwargs))
+            body = kwargs["data"].decode()
+            if "get.device.attachInfo" in body:
+                return _FakeResponse("<not-xml>")
+            return _FakeResponse(
+                "<envelope><body><error>0</error></body></envelope>"
+            )
+
+    session = _FailAttachSession()
+    client = VimarClient(
+        session, "10.0.0.5", "ABCD1234", fallback_channel=0
+    )
+    asyncio.run(client.async_open_door(1))
+    assert client.relay_history[-1]["door_channel"] == 0
+    assert len(session.calls) == 2
+
+
+def test_parse_attach_channels_supports_vendor_xml_variants() -> None:
+    """Both channel/lock nesting variants resolve to the right channel."""
+    old_style = (
+        "<envelope><body><content><channelinfo><channellist>"
+        "<channel><num>0</num><name>Entrance</name>"
+        "<lockinfo><num>1</num><name>Door 1</name><enable>1</enable></lockinfo>"
+        "<lockinfo><num>2</num><name>Door 2</name><enable>1</enable></lockinfo>"
+        "</channel></channellist></channelinfo></content></body></envelope>"
+    )
+    new_style = (
+        "<envelope><body><content><channelinfo><channelList>"
+        "<channel><type>cam</type><num>1</num>"
+        "<lockinfo><lock><num>2</num><name>Lock</name><enable>1</enable></lock>"
+        "</lockinfo></channel></channelList></channelinfo></content></body></envelope>"
+    )
+    old = parse_attach_channels(old_style)
+    new = parse_attach_channels(new_style)
+    assert choose_door_channel(old) == 0
+    assert old[0]["locks"] == [1, 2]
+    assert choose_door_channel(new) == 1
+    assert new[0]["enabled_locks"] == [2]
+    assert parse_attach_channels("not xml") == []
+    assert choose_door_channel([]) is None
+
+
+def test_default_door_channel_model_heuristic() -> None:
+    """Known older and newer model names get a sane fallback channel."""
+    assert default_door_channel_for_model("IDS9457W") == 0
+    assert default_door_channel_for_model("Vimar K42955 (IDS9457AW)") == 1
+    assert default_door_channel_for_model(None) == 1
 
 
 def test_diagnostic_command_reports_never_raise() -> None:
