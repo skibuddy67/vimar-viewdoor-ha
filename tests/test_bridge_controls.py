@@ -131,6 +131,52 @@ def test_guarded_assembler_survives_bad_audio_and_keeps_video() -> None:
         server.close()
 
 
+def test_guarded_and_stock_assemblers_match_on_valid_media() -> None:
+    """The safety wrapper is behaviourally identical for normal video/audio."""
+    from quii_helper.streaming.h264 import H264LiveAssembler as StockAssembler
+
+    valid = [
+        _media_packet(_cpacket(0xE3, b"\xd5" * 160, codec=4, channels=1)),
+        _media_packet(_cpacket(0xE1, AU_PAYLOAD, codec=1, channels=0, sample_rate=0)),
+    ]
+    stock_units: list[bytes] = []
+    guarded_units: list[bytes] = []
+    stock_audio = []
+    guarded_audio = []
+    stock = StockAssembler(
+        sink=stock_units.append,
+        audio_sink=stock_audio.append,
+        wait_for_keyframe=False,
+    )
+    guarded = GuardedLiveAssembler(
+        sink=guarded_units.append,
+        audio_sink=guarded_audio.append,
+        wait_for_keyframe=False,
+    )
+    for packet in valid:
+        stock.feed_message(packet)
+        guarded.feed_message(packet)
+    assert stock_units == guarded_units
+    assert [f.data for f in stock_audio] == [f.data for f in guarded_audio]
+    assert stock_audio[0].channels == guarded_audio[0].channels == 1
+    assert guarded.audio_dropped == 0
+    assert guarded.access_unit_count == stock.access_unit_count == 1
+
+
+def test_camera_rtsp_stream_uses_guarded_assembler() -> None:
+    """The patched quii-helper stream instantiates our audio-safe assembler."""
+    server = AlwaysAudioRtspServer(
+        host="127.0.0.1", port=0, path="/live", audio=True
+    )
+    dummy = SimpleNamespace(
+        server=server,
+        audio=True,
+        _observe_audio_frame=lambda frame: None,
+    )
+    assembler = CameraRtspStream._new_assembler(dummy, wait_for_keyframe=True)
+    assert isinstance(assembler, GuardedLiveAssembler)
+
+
 def test_teardown_session_sends_type7_before_closing() -> None:
     config = AutonomousConfig(
         connection_mode="lan",
@@ -272,10 +318,13 @@ def test_release_keeps_active_viewer_session(monkeypatch) -> None:
     assert not spawned[0].closed
 
 
-def test_prepare_reuses_existing_session_and_release_leaves_it(monkeypatch) -> None:
+def test_prepare_reuses_existing_viewer_session_and_release_leaves_it(
+    monkeypatch,
+) -> None:
     bridge, spawned = _make_bridge(monkeypatch)
-    first = bridge.prepare_relay(timeout=0.2)
-    assert first["owned"] is True
+    # A session that already existed before the relay press belongs to a
+    # viewer/idle linger, not to the relay workflow.
+    assert bridge.ensure_started() is spawned[0]
     shared = bridge.prepare_relay(timeout=0.2)
     assert shared["ok"] is True
     assert shared["owned"] is False
@@ -283,6 +332,19 @@ def test_prepare_reuses_existing_session_and_release_leaves_it(monkeypatch) -> N
     assert released["closed"] is False
     assert released["reason"] == "no_owned_session"
     assert bridge.session is spawned[0]
+
+
+def test_repeated_prepare_keeps_relay_ownership_and_releases(monkeypatch) -> None:
+    bridge, spawned = _make_bridge(monkeypatch)
+    first = bridge.prepare_relay(timeout=0.2)
+    assert first["owned"] is True
+    second = bridge.prepare_relay(timeout=0.2)
+    assert second["ok"] is True and second["owned"] is True
+    assert bridge.session is spawned[0]
+    released = bridge.release_relay()
+    assert released["closed"] is True
+    assert bridge.session is None
+    assert spawned[0].closed
 
 
 def test_monitor_closes_unreleased_relay_session(monkeypatch) -> None:

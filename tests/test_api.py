@@ -305,6 +305,58 @@ def test_parse_attach_channels_supports_vendor_xml_variants() -> None:
     assert choose_door_channel([]) is None
 
 
+def test_legacy_config_entry_shape_still_uses_channel_zero() -> None:
+    """Old HA entries lack scheme/door_channel; they keep working on channel 0."""
+    legacy_config = {
+        "host": "192.168.1.5",
+        "port": 80,
+        "auth_code": "A" * 64,
+        "name": "Cancelletto",
+        "stream_port": 8556,
+        "stream_url": "rtsp://127.0.0.1:8556/live",
+        "two_way_audio": True,
+        "bridge_mode": "embedded",
+    }
+    assert resolve_endpoint(legacy_config) == (SCHEME_HTTP, 80)
+
+    class _LegacyDeviceSession(_RecordingSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = []
+
+        def post(self, url: str, **kwargs: object) -> _FakeResponse:
+            self.calls.append((url, kwargs))
+            body = kwargs["data"].decode()
+            if "get.device.attachInfo" in body:
+                return _FakeResponse(
+                    "<envelope><body><error>-1</error></body></envelope>"
+                )
+            if "get.product.info" in body:
+                return _FakeResponse(
+                    "<envelope><body><error>0</error><content>"
+                    "<version>V401R001B002</version>"
+                    "</content></body></envelope>"
+                )
+            return _FakeResponse(
+                "<envelope><body><error>0</error></body></envelope>"
+            )
+
+    session = _LegacyDeviceSession()
+    client = VimarClient(
+        session,
+        legacy_config["host"],
+        legacy_config["auth_code"],
+        legacy_config["port"],
+        resolve_endpoint(legacy_config)[0],
+        door_channel=None,
+        fallback_channel=0,
+    )
+    asyncio.run(client.async_open_door(1))
+    door = ET.fromstring(session.calls[-1][1]["data"])
+    assert door.findtext(".//door") == "0"
+    assert client.relay_history[-1]["door_channel"] == 0
+
+
 def test_default_door_channel_model_heuristic() -> None:
     """Known older and newer model names get a sane fallback channel."""
     assert default_door_channel_for_model("IDS9457W") == 0
