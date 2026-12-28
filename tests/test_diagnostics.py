@@ -204,7 +204,7 @@ def test_diagnostics_report_collects_device_bridge_and_history(
     )
     serialized = json.dumps(report)
 
-    assert report["environment"]["integration_version"] == "0.5.2"
+    assert report["environment"]["integration_version"] == "0.6.0"
     assert report["config"]["resolved_scheme"] == "https"
     assert report["config"]["resolved_port"] == 443
     assert report["config"]["auth_code"] == {
@@ -256,7 +256,7 @@ def test_diagnostics_report_always_returns_when_everything_is_offline(
     serialized = json.dumps(report)
 
     assert report["config"]["host"] == "10.0.0.5"
-    assert report["environment"]["integration_version"] == "0.5.2"
+    assert report["environment"]["integration_version"] == "0.6.0"
     product = report["device"]["xml_commands"]["get.product.info"]
     assert product["ok"] is False
     assert product["transport_error"] == "OSError: doorbell unreachable"
