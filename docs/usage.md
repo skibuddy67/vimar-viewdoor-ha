@@ -55,10 +55,12 @@ pedestrian gate on an installation you did not wire yourself.
 
 The integration reads the doorbell's `get.device.attachInfo` channel/lock tree
 read-only during setup (and automatically on first relay use for older config
-entries) to select the correct door-station channel. Newer K42955/IDS9457AW
-firmware uses channel 1 while older IDS9457W installations may use channel 0;
-if the device is temporarily unavailable the existing channel is kept. You can
-override this under **Configure** → **Door station channel** if needed.
+entries), and when that command is unsupported it falls back to the read-only
+firmware revision (`V401R001B002` → channel 0; V100.* / `V401R001B030` →
+channel 1). Newer K42955/IDS9457AW firmware uses channel 1 while older
+IDS9457W installations may use channel 0; if both probes are unavailable the
+existing channel is kept. You can override this under **Configure** → **Door
+station channel** if needed.
 
 For managed bridge entries, pressing a relay briefly prepares the single video
 session (which also releases an incoming monitor call/ringtone on models that

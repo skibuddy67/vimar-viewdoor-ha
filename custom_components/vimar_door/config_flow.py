@@ -23,6 +23,7 @@ from .api import (
     VimarError,
     choose_door_channel,
     default_door_channel_for_model,
+    default_door_channel_for_version,
     normalize_scheme,
 )
 from .bootstrap import BootstrapError, BootstrapResult, bootstrap, new_client_id
@@ -151,9 +152,16 @@ async def _async_detect_door_channel(
         scheme,
     )
     try:
-        return choose_door_channel(await client.async_attach_channels())
-    except Exception:  # noqa: BLE001 - detection falls back to model default
-        return None
+        selected = choose_door_channel(await client.async_attach_channels())
+    except Exception:  # noqa: BLE001 - detection falls back to firmware/model
+        selected = None
+    if selected is None:
+        try:
+            version = await client.async_product_version()
+            selected = default_door_channel_for_version(version)
+        except Exception:  # noqa: BLE001
+            selected = None
+    return selected
 
 
 def _coerce_door_channel(value: object, default: int = DEFAULT_DOOR_CHANNEL) -> int:

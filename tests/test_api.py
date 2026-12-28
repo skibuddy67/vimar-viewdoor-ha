@@ -15,6 +15,7 @@ from custom_components.vimar_door.api import (
     choose_door_channel,
     configuration_url,
     default_door_channel_for_model,
+    default_door_channel_for_version,
     encode_device_password,
     normalize_scheme,
     parse_attach_channels,
@@ -276,7 +277,7 @@ def test_auto_door_channel_falls_back_when_probe_fails() -> None:
     )
     asyncio.run(client.async_open_door(1))
     assert client.relay_history[-1]["door_channel"] == 0
-    assert len(session.calls) == 2
+    assert len(session.calls) == 3
 
 
 def test_parse_attach_channels_supports_vendor_xml_variants() -> None:
@@ -309,6 +310,54 @@ def test_default_door_channel_model_heuristic() -> None:
     assert default_door_channel_for_model("IDS9457W") == 0
     assert default_door_channel_for_model("Vimar K42955 (IDS9457AW)") == 1
     assert default_door_channel_for_model(None) == 1
+    assert default_door_channel_for_version("V401R001B002") == 0
+    assert default_door_channel_for_version("V401R001B030") == 1
+    assert default_door_channel_for_version("V100.R001.A333.00.G0078.B002") == 1
+    assert default_door_channel_for_version("unknown") is None
+
+
+def test_auto_door_channel_uses_firmware_when_attach_info_fails() -> None:
+    """Firmware fallback auto-detects even when attachInfo returns -1."""
+    opened = "<envelope><body><error>0</error><content/></body></envelope>"
+
+    class _VersionSession(_RecordingSession):
+        def __init__(self, version: str) -> None:
+            super().__init__()
+            self.version = version
+            self.calls = []
+
+        def post(self, url: str, **kwargs: object) -> _FakeResponse:
+            self.calls.append((url, kwargs))
+            body = kwargs["data"].decode()
+            if "get.device.attachInfo" in body:
+                return _FakeResponse(
+                    "<envelope><body><error>-1</error></body></envelope>"
+                )
+            if "get.product.info" in body:
+                return _FakeResponse(
+                    "<envelope><body><error>0</error><content>"
+                    f"<version>{self.version}</version>"
+                    "</content></body></envelope>"
+                )
+            return _FakeResponse(opened)
+
+    old_session = _VersionSession("V401R001B002")
+    old_client = VimarClient(
+        old_session, "10.0.0.5", "ABCD1234", fallback_channel=1
+    )
+    asyncio.run(old_client.async_open_door(1))
+    assert old_client.relay_history[-1]["door_channel"] == 0
+    old_door = ET.fromstring(old_session.calls[-1][1]["data"])
+    assert old_door.findtext(".//door") == "0"
+
+    new_session = _VersionSession("V401R001B030")
+    new_client = VimarClient(
+        new_session, "10.0.0.5", "ABCD1234", fallback_channel=0
+    )
+    asyncio.run(new_client.async_open_door(1))
+    assert new_client.relay_history[-1]["door_channel"] == 1
+    new_door = ET.fromstring(new_session.calls[-1][1]["data"])
+    assert new_door.findtext(".//door") == "1"
 
 
 def test_diagnostic_command_reports_never_raise() -> None:

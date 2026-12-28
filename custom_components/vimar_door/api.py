@@ -233,6 +233,22 @@ def default_door_channel_for_model(model: object) -> int:
     return DEFAULT_DOOR_CHANNEL
 
 
+def default_door_channel_for_version(version: object) -> int | None:
+    """Return the known channel for a firmware revision, if recognised."""
+    text = str(version or "").strip().upper()
+    if not text:
+        return None
+    # K42955 / IDS9457AW firmware families (V100.* and V401R001B030).
+    if text.startswith("V100.") or text.startswith("V100R"):
+        return DEFAULT_DOOR_CHANNEL
+    if text.startswith("V401R001B030"):
+        return DEFAULT_DOOR_CHANNEL
+    # Older IDS9457W firmware.
+    if text.startswith("V401R001B002"):
+        return DOOR_CHANNEL
+    return None
+
+
 def parse_error(root: ET.Element) -> str:
     """Return the `<error>` code, or `""` for success/no error element."""
     element = root.find(".//error")
@@ -308,6 +324,12 @@ class VimarClient:
         except Exception:  # noqa: BLE001 - probing must never block a relay
             selected = None
         if selected is None:
+            try:
+                version = await self.async_product_version()
+                selected = default_door_channel_for_version(version)
+            except Exception:  # noqa: BLE001
+                selected = None
+        if selected is None:
             selected = self._fallback_channel
         self._door_channel = selected
         return selected
@@ -359,11 +381,15 @@ class VimarClient:
         root, _ = await self._post_raw(command, content)
         return root
 
-    async def async_validate(self) -> str:
-        """Validate host and auth code, returning the firmware version."""
+    async def async_product_version(self) -> str:
+        """Read the firmware version from the read-only product info reply."""
         root = await self._post("get.product.info")
         version = root.findtext(".//version")
         return (version or "").strip()
+
+    async def async_validate(self) -> str:
+        """Validate host and auth code, returning the firmware version."""
+        return await self.async_product_version()
 
     async def async_open_door(self, locknumber: int) -> None:
         """Fire one physical relay (1 or 2)."""
